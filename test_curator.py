@@ -1,0 +1,299 @@
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+import numpy as np
+from demo import generate, write_mrc
+from model import StarProject, Transform, Volume, match_volumes
+
+
+class ProjectTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def test_round_trip_across_tomograms(self):
+        path = generate(self.root)
+        p = StarProject(path)
+        unchanged = dict(p.rows)
+        original = path.read_bytes()
+        v = Volume(self.root/"tomo_A.mrc")
+        t = Transform(True,v.dims,v.voxel)
+        new = p.add("tomo_A",t.stored([247,148,28]))
+        other = min(p.groups["tomo_B"])
+        p.remove(other)
+        self.assertIn(new,p.groups["tomo_A"])
+        self.assertNotIn(other,p.groups["tomo_B"])
+        p.undo()
+        self.assertIn(other,p.groups["tomo_B"])
+        p.undo()
+        self.assertNotIn(new,p.rows)
+        self.assertFalse(p.dirty)
+        p.redo()
+        p.redo()
+        out = self.root/"curated.star"
+        p.save(out)
+        self.assertFalse(p.dirty)
+        self.assertEqual(original,path.read_bytes())
+        q = StarProject(out)
+        self.assertTrue(p.text.split("data_particles")[0] == q.text.split("data_particles")[0])
+        self.assertEqual(q.cols,p.cols)
+        self.assertEqual(sorted(q.rows.values()),sorted(p.rows.values()))
+        self.assertEqual(set(unchanged.values()) - set(q.rows.values()),{unchanged[other]})
+        np.testing.assert_array_equal(t.display(q.xyz[max(q.rows)]),[247,148,28])
+        with self.assertRaises(ValueError):
+            p.save(path)
+
+    def test_pixel_coords_wrapped_quoted_rows_and_unmatched(self):
+        s = self.root/"test.star"
+        s.write_text("""data_general
+_rlnDescription
+;test
+multiline
+;
+
+data_particles
+loop_
+_rlnMicrographName #1
+_rlnCoordinateX #2
+_rlnCoordinateY #3
+_rlnCoordinateZ #4
+_rlnImageName #5
+_rlnCustom #6
+'tomo odd.mrc' 9 13
+17 000001@existing.mrcs 0042
+other 1 2 3 ? 'unchanged string'
+data_aux
+loop_
+_rlnSomething #1
+'x y'
+""")
+        p = StarProject(s)
+        t = Transform(False,[40,40,40],[np.nan]*3,4,1)
+        np.testing.assert_equal(t.display(p.xyz[0]),[2,3,4])
+        p.add("tomo odd.mrc",t.stored([5,6,7]))
+        out = self.root/"out.star"
+        p.save(out)
+        q = StarProject(out)
+        self.assertEqual(q.rows[0],p.rows[0])
+        self.assertEqual(q.rows[1],p.rows[1])
+        self.assertEqual(q.rows[2][4:],("?", "?"))
+        self.assertEqual(q.text[q.text.index("data_aux"):],p.text[p.text.index("data_aux"):])
+
+    def test_empty_and_reexport(self):
+        s = self.root/"test.star"
+        s.write_text("""data_particles
+loop_
+_rlnTomoName #1
+_rlnCoordinateX #2
+_rlnCoordinateY #3
+_rlnCoordinateZ #4
+
+data_more
+_x 1
+""")
+        p = StarProject(s)
+        self.assertEqual(len(p.rows),0)
+        i = p.add("new", [1,2,3])
+        out = self.root/"out.star"
+        p.save(out)
+        self.assertEqual(len(StarProject(out).rows),1)
+        p.remove(i)
+        p.save(out)
+        self.assertEqual(len(StarProject(out).rows),0)
+        self.assertIn("_rlnCoordinateZ #4",out.read_text())
+
+    def test_species_reopen_combined_and_split_with_undo(self):
+        path = self.root/"particles.star"
+        path.write_text("""data_optics
+loop_
+_rlnOpticsGroup #1
+_rlnOpticsGroupName #2
+1 original
+
+data_particles
+loop_
+_rlnTomoName #1
+_rlnCoordinateX #2
+_rlnCoordinateY #3
+_rlnCoordinateZ #4
+_rlnOpticsGroup #5
+a 7 11 13 1
+b 10 11 14 1
+b 12 13 15 1
+
+data_other
+_rlnKeepThis 456
+""")
+        project = StarProject(path)
+        a = project.define_species("Ribosome")
+        b = project.define_species("Membrane complex")
+        project.assign(0,a)
+        added = project.add("b",[20,21,22],species=b)
+        project.assign(1,b)
+        project.undo()
+        self.assertEqual(project.classes[1],0)
+        project.redo()
+        self.assertEqual(project.classes[1],b)
+        project.define_species("Complex / B",existing=b)
+        combined = self.root/"combined.star"
+        project.save(combined)
+        out = StarProject(combined)
+        self.assertEqual(out.classes,{0:a,1:b,2:0,3:b})
+        self.assertEqual(out.species,{a:"Ribosome",b:"Complex / B"})
+        self.assertEqual(out.rows[0][:-1],project.rows[0])
+        self.assertEqual(out.rows[3][:-1],project.rows[added])
+        self.assertIn("_rlnClassNumber #6",out.text)
+        self.assertIn("1 original",out.text)
+        self.assertIn("_rlnKeepThis 456",out.text)
+        export = self.root/"split"
+        export.mkdir()
+        files = project.export_species(export)
+        self.assertEqual(len(files),3)
+        for c,file in zip((0,a,b),files):
+            split = StarProject(file)
+            self.assertTrue(split.rows)
+            self.assertTrue(all(x==c for x in split.classes.values()))
+            self.assertIn("_rlnKeepThis 456",split.text)
+        with self.assertRaises(FileExistsError):
+            project.export_species(export)
+
+    def test_import_classes_and_user_label_undo(self):
+        path = self.root/"legacy.star"
+        path.write_text("""data_particles
+loop_
+_rlnTomoName #1
+_rlnCoordinateX #2
+_rlnCoordinateY #3
+_rlnCoordinateZ #4
+_rlnClassNumber #5
+a 7 11 13 4
+b 10 11 14 2
+""")
+        project = StarProject(path)
+        self.assertEqual(project.species,{2:"Class 2",4:"Class 4"})
+        project.define_species("First species",existing=2)
+        project.undo()
+        self.assertEqual(project.species[2],"Class 2")
+        project.redo()
+        self.assertEqual(project.species[2],"First species")
+        project.assign(0,2)
+        path_out = self.root/"out.star"
+        project.save(path_out)
+        out = StarProject(path_out)
+        self.assertEqual(out.classes,{0:2,1:2})
+        self.assertEqual(out.text.count("_rlnClassNumber"),1)
+
+    def test_match_ambiguity_and_folders(self):
+        a,b = [self.root / f for f in ("a","b")]
+        a.mkdir()
+        b.mkdir()
+        paths = [a/"same.mrc",b/"same.mrc",b/"unique.rec"]
+        self.assertNotIn("same",match_volumes(self.root,["same"],paths))
+        self.assertEqual(match_volumes(self.root,["b/same","unique"],paths),
+                         {"b/same":paths[1],"unique":paths[2]})
+
+    def test_ext_header_axis_order_and_big_endian(self):
+        a = np.arange(60).reshape(3,4,5)
+        path = self.root/"a.rec"
+        write_mrc(path,a,voxel=(1.25,2.5,5.),endian=">",axes=(2,1,3),extended=128)
+        v = Volume(path)
+        np.testing.assert_array_equal(v.data,a.transpose(0,2,1))
+        np.testing.assert_array_equal(v.voxel,[1.25,2.5,5])
+        np.testing.assert_array_equal(v.plane(0,0), a[:,0,:])
+
+
+@unittest.skipUnless(os.environ.get("TEST_CURATOR_GUI"),"set TEST_CURATOR_GUI=1 with a display")
+class GuiTests(unittest.TestCase):
+    def test_actual_canvas_add_switch_remove_save(self):
+        import time
+        import tkinter as tk
+        from particle_curator import App
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            star = generate(directory)
+            root = tk.Tk()
+            errors = []
+            root.report_callback_exception = lambda *exc: errors.append(exc)
+            app = App(root)
+            try:
+                app.open_star(star)
+                app.open_folder(directory)
+                def settle():
+                    root.update()
+                    time.sleep(.025)
+                    root.update()
+                    self.assertFalse(errors, errors)
+                settle()
+                self.assertEqual(app.active,("star","tomo_A"))
+                self.assertEqual(len(app.project.groups["tomo_A"]),4)
+                self.assertTrue(app.visible)
+                self.assertEqual(app.sampling.volume_source,"MRC header")
+                from unittest.mock import patch
+                with patch("particle_curator.simpledialog.askstring",return_value="Ribosome"):
+                    app.new_species()
+                rib = app.species_id
+                app.mode.set("Add")
+                ox,oy = app.offset
+                sx,sy = int(ox+247.5*app.scale+.5), int(oy+148.5*app.scale+.5)
+                app.canvas.event_generate("<Button-1>",x=sx,y=sy)
+                settle()
+                self.assertEqual(len(app.project.groups["tomo_A"]),5)
+                self.assertEqual(app.project.classes[app.selected],rib)
+                app.tree.selection_set(app.key_to_item[("star","tomo_B")])
+                settle()
+                self.assertEqual(app.active,("star","tomo_B"))
+                with patch("particle_curator.simpledialog.askstring",return_value="Complex"):
+                    app.new_species()
+                comp = app.species_id
+                settle()
+                target,x,y,_ = app.visible[-1]
+                app.mode.set("Assign")
+                app.canvas.event_generate("<Button-1>",x=round(x),y=round(y))
+                settle()
+                self.assertEqual(app.project.classes[target],comp)
+                removed,x,y,_ = app.visible[0]
+                app.mode.set("Remove")
+                app.canvas.event_generate("<Button-1>",x=round(x),y=round(y))
+                settle()
+                self.assertNotIn(removed,app.project.rows)
+                app.undo()
+                self.assertIn(removed,app.project.rows)
+                app.redo()
+                self.assertNotIn(removed,app.project.rows)
+                app.tree.selection_set(app.key_to_item[("star","tomo_A")])
+                settle()
+                self.assertEqual(app.active,("star","tomo_A"))
+                self.assertEqual(len(app.project.groups["tomo_A"]),5)
+                app.plane.set("XZ")
+                app.change_plane()
+                settle()
+                app.last_output = directory/"curated.star"
+                self.assertTrue(app.save())
+                exported = StarProject(app.last_output)
+                self.assertEqual(len(exported.groups["tomo_A"]),5)
+                self.assertEqual(len(exported.groups["tomo_B"]),3)
+                self.assertEqual(exported.species,{rib:"Ribosome",comp:"Complex"})
+                out_folder = directory/"split"
+                out_folder.mkdir()
+                self.assertEqual(len(app.export_species(out_folder)),3)
+
+                # Drive the actual sampling dialog through Tk; set a manual override.
+                def submit_override():
+                    from particle_curator import SamplingDialog
+                    box = next(w for w in root.winfo_children() if isinstance(w,SamplingDialog))
+                    box.vars["volume_override"].set("9 10 11")
+                    box.ok()
+                root.after(100,submit_override)
+                app.coordinates()
+                settle()
+                self.assertIn("Manual override",app.sampling.volume_source)
+                np.testing.assert_array_equal(app.sampling.volume,[9,10,11])
+            finally:
+                root.destroy()
+
+
+if __name__ == "__main__":
+    unittest.main()
