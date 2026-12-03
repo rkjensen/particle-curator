@@ -3,6 +3,7 @@ from collections import defaultdict
 from pathlib import Path
 import math
 import json
+import operator
 import os
 import re
 import struct
@@ -203,6 +204,10 @@ class StarProject:
         return {value(r[ix]) for r in self.rows.values()} - {"?", "."}
 
     def _apply(self, i, data):
+        if isinstance(i, tuple):
+            for idx, state in zip(i, data):
+                self._apply(idx, state)
+            return
         if i is None:
             self.species = data.copy()
             return
@@ -220,9 +225,14 @@ class StarProject:
             if i >= self.initial_n:
                 self.add_ids.add(i)
 
+    def _snapshot(self, i):
+        return (self.rows[i], self.by_id[i], self.xyz[i], self.classes[i]) if i in self.rows else None
+
     def _change(self, i, data):
-        prior = self.species.copy() if i is None else (
-            (self.rows[i], self.by_id[i], self.xyz[i], self.classes[i]) if i in self.rows else None)
+        if isinstance(i, tuple):
+            prior = tuple(self._snapshot(idx) for idx in i)
+        else:
+            prior = self.species.copy() if i is None else self._snapshot(i)
         self.revision += 1
         self.undo_stack.append((i, prior, data, self.mark, self.revision))
         self.mark = self.revision
@@ -304,6 +314,41 @@ class StarProject:
     def remove(self, i):
         if i in self.rows:
             self._change(i, None)
+
+    @staticmethod
+    def _unsigned_index(item, label):
+        if isinstance(item, (bool, np.bool_)):
+            raise ValueError(f"{label} must be a non-negative integer.")
+        try:
+            n = operator.index(item)
+        except TypeError as exc:
+            raise ValueError(f"{label} must be a non-negative integer.") from exc
+        if n < 0:
+            raise ValueError(f"{label} must be a non-negative integer.")
+        return n
+
+    def _live_batch_ids(self, ids):
+        # Fully validate the input before creating or executing a history entry.
+        unique = dict.fromkeys(self._unsigned_index(i, "Particle ID") for i in ids)
+        return tuple(i for i in unique if i in self.rows)
+
+    def remove_many(self, ids):
+        """Remove the live, unique IDs as a single undoable edit."""
+        selected = self._live_batch_ids(ids)
+        if selected:
+            self._change(selected, (None,) * len(selected))
+        return len(selected)
+
+    def assign_many(self, ids, species):
+        """Reassign live, unique IDs in one edit; class 0 clears the assignment."""
+        c = self._unsigned_index(species, "Species ID")
+        if c and c not in self.species:
+            raise ValueError("Choose a defined species.")
+        selected = tuple(i for i in self._live_batch_ids(ids) if self.classes[i] != c)
+        if selected:
+            states = tuple((self.rows[i], self.by_id[i], self.xyz[i], c) for i in selected)
+            self._change(selected, states)
+        return len(selected)
 
     def _write(self, output, ids, *, filtered=False):
         output = Path(output)

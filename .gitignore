@@ -7,3 +7,6 @@ demo_data/
 *.map
 *.rec
 *.star
+
+# Local viewer state and review decisions
+*.curation.json

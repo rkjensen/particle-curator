@@ -1,4 +1,4 @@
-# Particle Curator 1.3
+# Particle Curator 1.4
 
 A local desktop viewer for manually editing 3D particle picks across a folder of
 cryo-ET tomograms. Open one STAR, switch between volumes, and save one curated
@@ -57,6 +57,58 @@ The two tomograms should show 5 and 3 picks after you reopen the exported STAR.
 | Step through slices | Wheel or Up / Down; Shift+wheel steps by five |
 | Zoom / pan / fit | Ctrl+wheel / Shift+drag / F |
 | Undo / redo / save | Ctrl+Z / Ctrl+Y / Ctrl+S |
+
+## Review, batch edit, and resume
+
+### Linked views
+
+With **Linked views** enabled, select an existing pick in **Inspect** mode.
+The XY, XZ and YZ panes show a small crop around the same 3D centre.
+Switch between a single slice and averaging **3, 5 or 7 slices** in each view
+to see faint features. The averaging is for display only. It reads only the
+small crops from the memory-mapped volume and does not change the main slice
+or the pick. The panes also follow the current pick in the review queue.
+
+### Review queue
+
+1. Enable **Review queue**, select **Current tomogram** or **All tomograms**,
+   and click **Next**. Only picks in matched volumes can be visited.
+2. Choose a numeric STAR column to sort by score. With a cutoff, the queue
+   starts with scores closest to it on either side. Without a cutoff, higher
+   scores come first; missing scores come last. **Tomogram order** uses
+   the tomogram name and original row order within each tomogram.
+3. Mark picks **Keep**, **Reject**, or **Unsure**. Use **[** and **]** for
+   previous/next, or **K**, **R**, and **U** to mark while the queue is open.
+   **Pending only** skips all marked picks; uncheck it to revisit decisions.
+   **Advance after marking** can be turned off.
+4. A reject mark is not a deletion. **Remove rejected** applies an explicit
+   batch removal to the chosen review scope. Cancel the confirmation to keep
+   all rows. One Undo restores the batch.
+
+Use **Mark tomogram reviewed** in the sidebar to check off a tomogram
+independently of individual marks. Review marks and checkmarks are saved in
+curation sessions, not in the exported STAR.
+
+### Batch lasso
+
+Click **Lasso** (or press **L**). Choose **Current slice**, **Visible slab**
+(using the Depth setting), or **Whole tomogram**. Whole-tomogram mode projects
+picks from all depths onto the current plane, including picks not currently
+visible in the overlay. Then choose **Remove** or **Assign to active species**,
+draw around the picks, and confirm the preview count. **Show only active**
+also filters lasso candidates. Press **Esc** to cancel. A whole lasso action
+is one Undo/Redo step.
+
+### Resumable sessions
+
+**Session → Save curation session** writes a separate `.curation.json` file.
+It stores pending STAR edits, review marks, reviewed tomograms, display
+settings, last slice/zoom/pan per volume, and manual matches and pixel-size
+overrides. **Open curation session** resumes these without modifying the
+source STAR or copying any tomograms. Keep the original STAR and volumes:
+if moved, you can locate them on reopen, and the original STAR must match
+the saved checksum. Reopening starts a fresh Undo history. To pass picks
+to RELION, still use **Save STAR** or **Export**.
 
 ## Label and export multiple species
 
@@ -150,5 +202,5 @@ and [RELION 4 particle set](https://relion.readthedocs.io/en/release-4.0/Referen
 ## Tests
 
 `python -m unittest -v` runs STAR round trips, coordinate transforms, filename
-matching, metadata detection, species exports and MRC axis/byte-order tests. Set `TEST_CURATOR_GUI=1` with a graphical
-display to run the canvas workflow and edit the pixel-size override dialog as well.
+matching, metadata detection, species exports, review and session state, and MRC axis/byte-order tests. Set `TEST_CURATOR_GUI=1` with a graphical
+display to run the canvas workflows, including scored review, linked panes, lasso, and resuming a session.

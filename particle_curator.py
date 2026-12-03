@@ -11,6 +11,10 @@ from PIL import Image, ImageTk
 from model import StarProject, Transform, Volume, VOLUME_EXTENSIONS, match_volumes, stem
 from sampling import StarSampling
 from origins import OriginShifts, valid_voxel
+from batch import lasso_ids
+from detail_views import DetailViews
+from review import ReviewPanel, ReviewQueue, NO_SCORE
+from session import load_session, read_session_paths, save_session
 
 BG = "#10151e"
 PANEL = "#171f2b"
@@ -116,6 +120,36 @@ class SamplingDialog(simpledialog.Dialog):
         return True
 
 
+LASSO_SCOPES = (
+    ("slice", "Current slice"),
+    ("slab", "Visible slab (Depth setting)"),
+    ("tomogram", "Whole tomogram (all depths projected)"),
+)
+
+
+class BatchDialog(simpledialog.Dialog):
+    def __init__(self,parent,species_label):
+        self.species_label = species_label
+        super().__init__(parent,title="Batch lasso")
+
+    def body(self,master):
+        master.configure(bg=BG,padx=10,pady=6)
+        self.scope = tk.StringVar(value="slice")
+        self.action = tk.StringVar(value="remove")
+        ttk.Label(master,text="Limit the lasso to:",style="ViewTitle.TLabel").pack(anchor="w")
+        for value,text in LASSO_SCOPES:
+            ttk.Radiobutton(master,text=text,variable=self.scope,value=value).pack(anchor="w",pady=2)
+        ttk.Separator(master).pack(fill="x",pady=6)
+        ttk.Radiobutton(master,text="Remove picks",variable=self.action,value="remove").pack(anchor="w",pady=2)
+        ttk.Radiobutton(master,text=f"Assign to {self.species_label}",
+                        variable=self.action,value="assign").pack(anchor="w",pady=2)
+        ttk.Label(master,text="Drag around the picks, then confirm. One Undo reverses the batch.",
+                  style="Dim.TLabel",wraplength=390).pack(anchor="w",pady=(8,0))
+
+    def apply(self):
+        self.result = self.scope.get(),self.action.get()
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -124,6 +158,16 @@ class App:
         root.minsize(980, 670)
         root.configure(bg=BG)
         self.project = self.folder = self.active = self.volume = self.transform = None
+        self.review_queue = None
+        self.session_path = None
+        self.session_saved_mark = None
+        self.session_dirty = False
+        self.reviewed_tomos = set()
+        self.tomo_reviewed = tk.BooleanVar(value=False)
+        self.detail_enabled = tk.BooleanVar(value=True)
+        self.review_enabled = tk.BooleanVar(value=False)
+        self.batch_config = self.lasso = self.pending_focus = None
+        self.batch_preview = set()
         self.star_sampling = self.sampling = self.origin_model = None
         self.apply_origins = tk.BooleanVar(value=True)
         self.origin_warning = tk.StringVar(value="")
@@ -167,7 +211,11 @@ class App:
                             if f.casefold() in families), native)
         self.init_style()
         self.build()
+        self.mode.trace_add("write",lambda *a:self.schedule())
+        for state_var in (self.mode,self.window,self.invert,self.depth,self.show_marks):
+            state_var.trace_add("write",lambda *a:self.session_change())
         root.protocol("WM_DELETE_WINDOW", self.close)
+        root.bind("<Destroy>",self.on_destroy,add="+")
         for key, action in {"<Control-s>": self.save, "<Control-Shift-S>": lambda:self.save(True),
                             "<Control-z>":self.undo, "<Control-y>":self.redo,
                             "<Control-Shift-Z>": self.redo}.items():
@@ -240,6 +288,12 @@ class App:
         ttk.Label(identity,text="CRYO-ET  /  CURATION",style="Eyebrow.TLabel").pack(anchor="w")
         ttk.Button(header,text="Open STAR...",command=self.open_star).pack(side="left",padx=3)
         ttk.Button(header,text="Tomogram folder...",command=self.open_folder).pack(side="left",padx=3)
+        session_menu = tk.Menu(self.root,tearoff=False,bg=SURFACE,fg=TEXT,
+                               activebackground="#214b4a",activeforeground=TEXT)
+        session_menu.add_command(label="Open curation session...",command=self.open_session)
+        session_menu.add_command(label="Save curation session",command=self.save_session)
+        session_menu.add_command(label="Save curation session as...",command=lambda:self.save_session(True))
+        ttk.Menubutton(header,text="Session",menu=session_menu,padding=(7,5)).pack(side="left",padx=3)
         self.save_btn = ttk.Button(header,text="Save STAR",style="Accent.TButton",command=self.save)
         self.save_btn.pack(side="right",padx=(5,0))
         self.export_menu = tk.Menu(self.root,tearoff=False,bg=SURFACE,fg=TEXT,
@@ -287,6 +341,9 @@ class App:
         project_panel.pack(fill="x",before=listbox,side="bottom")
         ttk.Separator(project_panel).pack(fill="x",pady=(8,7))
         ttk.Label(project_panel,text="PROJECT",style="CardEyebrow.TLabel").pack(anchor="w")
+        self.reviewed_box = ttk.Checkbutton(project_panel,text="Mark tomogram reviewed",
+                            variable=self.tomo_reviewed,command=self.set_tomo_reviewed)
+        self.reviewed_box.pack(anchor="w",pady=(2,0))
         ttk.Label(project_panel,textvariable=self.info,style="CardDim.TLabel",wraplength=240).pack(anchor="w",pady=(3,8))
         ttk.Button(project_panel,text="Match volume / set STAR name...",command=self.map_volume).pack(fill="x")
         title = ttk.Frame(view)
@@ -328,11 +385,28 @@ class App:
                                              command=self.toggle_origins)
         self.origin_toggle.pack(side="right",padx=(4,0))
         self.origin_toggle.state(["disabled"])
-        self.canvas = tk.Canvas(view,bg=PLOT,highlightthickness=0,cursor="crosshair",takefocus=True)
-        self.canvas.pack(fill="both",expand=True)
+        workflow = ttk.Frame(view,style="Card.TFrame",padding=(8,4))
+        workflow.pack(fill="x",pady=(0,5))
+        ttk.Label(workflow,text="WORKFLOW",style="CardEyebrow.TLabel").pack(side="left",padx=(0,7))
+        ttk.Checkbutton(workflow,text="Linked views",variable=self.detail_enabled,
+                        command=self.toggle_details).pack(side="left",padx=(0,7))
+        ttk.Checkbutton(workflow,text="Review queue",variable=self.review_enabled,
+                        command=self.toggle_review_panel).pack(side="left",padx=(0,7))
+        self.lasso_btn = ttk.Button(workflow,text="Lasso...",style="Small.TButton",command=self.start_batch)
+        self.lasso_btn.pack(side="left")
+        self.batch_text = tk.StringVar(value="")
+        ttk.Label(workflow,textvariable=self.batch_text,style="CardDim.TLabel").pack(side="left",padx=7)
+        self.review_panel = ReviewPanel(view,on_step=self.review_step,on_mark=self.review_mark,
+                                        on_remove_rejected=self.remove_rejected,on_change=self.review_settings_changed)
+        self.viewport = ttk.Frame(view)
+        self.viewport.pack(fill="both",expand=True)
+        self.canvas = tk.Canvas(self.viewport,bg=PLOT,highlightthickness=0,cursor="crosshair",takefocus=True)
+        self.canvas.pack(side="left",fill="both",expand=True)
         self.base_image = self.canvas.create_image(0,0,anchor="nw")
         self.canvas.bind("<Configure>",lambda e:self.schedule())
         self.canvas.bind("<Button-1>",self.left_click)
+        self.canvas.bind("<B1-Motion>",self.lasso_move)
+        self.canvas.bind("<ButtonRelease-1>",self.lasso_finish)
         self.canvas.bind("<Button-3>",self.right_click)
         for button in (2,):
             self.canvas.bind(f"<Button-{button}>",self.pan_start)
@@ -342,8 +416,10 @@ class App:
         self.canvas.bind("<Motion>",self.hover)
         for sequence in ("<MouseWheel>","<Button-4>","<Button-5>"):
             self.canvas.bind(sequence,self.wheel)
+        self.details = DetailViews(self.viewport,stacked=True)
+        self.details.thickness.trace_add("write",lambda *a:self.session_change())
         nav = ttk.Frame(view,style="Card.TFrame",padding=(8,5))
-        nav.pack(fill="x",pady=(2,1))
+        nav.pack(fill="x",side="bottom",before=self.viewport,pady=(2,1))
         ttk.Label(nav,text="PLANE",style="CardEyebrow.TLabel").pack(side="left",padx=(0,6))
         for plane in PLANES:
             ttk.Radiobutton(nav,text=plane,variable=self.plane,value=plane,style="Tool.TRadiobutton",
@@ -353,7 +429,7 @@ class App:
         self.slice_label = ttk.Label(nav,textvariable=self.slice_text,width=12,anchor="e",style="Card.TLabel")
         self.slice_label.pack(side="right")
         settings = ttk.Frame(view,style="Card.TFrame",padding=(8,5))
-        settings.pack(fill="x")
+        settings.pack(fill="x",side="bottom",before=nav)
         ttk.Checkbutton(settings,text="Particles",variable=self.show_marks,command=self.schedule).pack(side="left")
         ttk.Label(settings,text="Depth ±",style="CardDim.TLabel").pack(side="left",padx=(10,2))
         depth = ttk.Spinbox(settings,from_=0,to=100,width=3,textvariable=self.depth,command=self.schedule)
@@ -373,12 +449,42 @@ class App:
         self.summary()
 
     def confirm_discard(self):
-        if not self.project or not self.project.dirty:
+        if not self.project:
             return True
+        star_pending = self.project.dirty and self.project.mark != self.session_saved_mark
+        if not (star_pending or self.session_dirty):
+            return True
+        if self.session_path or self.session_dirty:
+            ans = messagebox.askyesnocancel("Unsaved work",
+                "Save a curation session before continuing? This preserves picks and review progress without exporting a STAR.",
+                parent=self.root)
+            return self.save_session() if ans else ans is False
         ans = messagebox.askyesnocancel("Unsaved particle edits","Save your edits before continuing?",parent=self.root)
-        if ans:
-            return self.save()
-        return ans is False
+        return self.save() if ans else ans is False
+
+    def init_project(self,project,sampling):
+        self.project,self.star_sampling = project,sampling
+        self.origin_model = OriginShifts(project,sampling)
+        self.apply_origins.set(True)
+        self.origin_toggle.state(["!disabled"] if self.origin_model.has_origins else ["disabled"])
+        self.review_queue = ReviewQueue(project)
+        self.review_panel.set_score_columns(self.review_queue.score_columns)
+        self.review_panel.restore({})
+        self.review_panel.set_summary("")
+        self.reviewed_tomos = set()
+        self.session_path = self.session_saved_mark = None
+        self.session_dirty = False
+        self.species_id = 0
+        self.only_species.set(False)
+        self.refresh_species()
+        self.last_output = None
+        self.overrides,self.views = {},{}
+        self.active = None
+
+    def on_destroy(self,event):
+        if event.widget is self.root and self.pending is not None:
+            self.root.after_cancel(self.pending)
+            self.pending = None
 
     def close(self):
         if self.confirm_discard():
@@ -395,16 +501,7 @@ class App:
         except (OSError,ValueError) as e:
             messagebox.showerror("Could not open STAR",str(e),parent=self.root)
             return
-        self.project,self.star_sampling = project,sampling
-        self.origin_model = OriginShifts(project,sampling)
-        self.apply_origins.set(True)
-        self.origin_toggle.state(["!disabled"] if self.origin_model.has_origins else ["disabled"])
-        self.species_id = 0
-        self.only_species.set(False)
-        self.refresh_species()
-        self.last_output = None
-        self.overrides, self.views = {}, {}
-        self.active = None
+        self.init_project(project,sampling)
         self.rebuild()
         self.status.set(f"Loaded {self.project.path.name} | {len(self.project.rows):,} particles")
 
@@ -414,6 +511,7 @@ class App:
             return
         self.remember()
         self.folder = Path(path).resolve()
+        self.session_change()
         self.active = None
         self.rebuild()
 
@@ -458,6 +556,8 @@ class App:
                 tag = "missing" if not p else "new" if not n else ""
                 count = len(self.project.groups[n]) if n and self.project else 0
                 suffix = "  [no volume]" if not p else "  [no STAR name]" if not n and self.project else ""
+                if n in self.reviewed_tomos:
+                    label = "✓ " + label
                 item = self.tree.insert("", "end",text=label+suffix,values=(f"{count:,}",),tags=(tag,))
                 self.item_to_key[item] = k
                 self.key_to_item[k] = item
@@ -479,6 +579,10 @@ class App:
         self.save_btn.state(["!disabled"] if p else ["disabled"])
         self.undo_btn.state(["!disabled"] if p and p.undo_stack else ["disabled"])
         self.redo_btn.state(["!disabled"] if p and p.redo_stack else ["disabled"])
+        self.lasso_btn.state(["!disabled"] if p and self.volume and self.transform else ["disabled"])
+        name = self.entries.get(self.active,(None,None))[0]
+        self.reviewed_box.state(["!disabled"] if p and name else ["disabled"])
+        self.tomo_reviewed.set(name in self.reviewed_tomos)
         self.save_state.set(("UNSAVED" if p.dirty else "STAR LOADED") if p else "NO PROJECT")
         if not self.project:
             self.info.set(f"No STAR loaded  |  {len(self.files):,} volumes" if hasattr(self,"files") else "No STAR loaded")
@@ -499,6 +603,7 @@ class App:
             key = self.item_to_key[selected[0]]
             if key != self.active:
                 self.remember()
+                self.session_change()
                 self.activate(key)
 
     def remember(self):
@@ -509,6 +614,8 @@ class App:
         d.update(cross=self.cross.copy(),plane=self.plane.get(),zoom=self.zoom,pan=self.pan)
 
     def activate(self,key):
+        self.finish_batch_mode()
+        self.pending_focus = None
         self.active = key
         self.selected = None
         self.volume = None
@@ -535,7 +642,7 @@ class App:
                     self.coord.set(str(e))
                 if self.volume:
                     d = self.views.setdefault(path,{})
-                    self.cross = d.get("cross",self.volume.dims//2).copy()
+                    self.cross = np.clip(d.get("cross",self.volume.dims//2),0,self.volume.dims-1).copy()
                     self.plane.set(d.get("plane","XY"))
                     self.pan = d.get("pan",(0.,0.))
                     self.zoom = d.get("zoom",1.)
@@ -543,6 +650,8 @@ class App:
                     self.set_transform()
             else:
                 self.coord.set("No matched volume. Choose Match volume to link the correct reconstruction.")
+        self.summary()
+        self.refresh_review_summary()
         self.schedule()
 
     def set_transform(self):
@@ -611,6 +720,7 @@ class App:
         self.remember()
         self.overrides[name] = path
         self.project.names.add(name)
+        self.session_change()
         self.rebuild(prefer=("star",name))
         self.status.set(f"Matched {name} to {path.name}")
 
@@ -623,10 +733,13 @@ class App:
         if dialog.result is None:
             return
         d.update(dialog.result)
+        self.session_change()
         self.set_transform()
+        self.summary()
         self.schedule()
 
     def toggle_origins(self):
+        self.session_change()
         self.point_cache = None
         self.selected = None
         self.visible = []
@@ -664,6 +777,7 @@ class App:
             self.filter_species()
 
     def filter_species(self):
+        self.session_change()
         if self.only_species.get():
             self.selected = None
         self.schedule()
@@ -713,6 +827,7 @@ class App:
         self.slice_var.set(self.cross[axis])
 
     def change_plane(self,event=None):
+        self.session_change()
         self.zoom, self.pan = 1.,(0.,0.)
         self.set_slider()
         self.schedule()
@@ -725,11 +840,14 @@ class App:
             return
         axis = PLANES[self.plane.get()][2]
         k = min(max(int(v),0),int(self.volume.dims[axis])-1)
+        if self.cross[axis] != k:
+            self.session_change()
         self.cross[axis] = k
         self.slice_var.set(k)
         self.schedule()
 
     def fit(self):
+        self.session_change()
         self.zoom, self.pan = 1.,(0.,0.)
         self.schedule()
 
@@ -776,6 +894,7 @@ class App:
         canvas = self.canvas
         canvas.delete("overlay")
         self.visible = []
+        self.sync_details()
         w,h = canvas.winfo_width(),canvas.winfo_height()
         if w < 5 or h < 5:
             return
@@ -798,6 +917,10 @@ class App:
         k = int(self.cross[cx])
         self.slice_text.set(f"{'XYZ'[cx]}  {k} / {int(dims[cx])-1}")
         sw = max(.001,min(w/dims[ax],h/dims[bx]) * self.zoom)
+        if self.pending_focus is not None:
+            focus = self.pending_focus
+            self.pan = ((dims[ax]/2-focus[ax]-.5)*sw,(dims[bx]/2-focus[bx]-.5)*sw)
+            self.pending_focus = None
         ox = (w-dims[ax]*sw)/2 + self.pan[0]
         oy = (h-dims[bx]*sw)/2 + self.pan[1]
         self.scale,self.offset = sw,(ox,oy)
@@ -868,12 +991,17 @@ class App:
                 if selected_species is not None and c != selected_species:
                     continue
                 self.visible.append((i,x,y,dz))
-                active = i == self.selected
+                active = i == self.selected or i in self.batch_preview
                 added = i in self.project.add_ids
                 r = 9 if active else 6
                 color = GOLD if active else SPECIES_COLORS[(c-1)%len(SPECIES_COLORS)] if c else PINK if added else TEAL
                 canvas.create_oval(x-r,y-r,x+r,y+r,outline=color,width=2 if active else 1,
                                    dash=(2,2) if dz>.5 else (),tags="overlay")
+                if self.review_enabled.get() and self.review_queue:
+                    mark = self.review_queue.marks.get(i)
+                    if mark:
+                        dot_color = {"keep":TEAL,"reject":"#ff7688","unsure":GOLD}[mark]
+                        canvas.create_oval(x+r-2,y-r-2,x+r+3,y-r+3,fill=dot_color,outline=PLOT,tags="overlay")
         # A low-profile viewer readout stays legible over either image contrast.
         label = f"{self.plane.get()}   /   {len(self.visible):,} visible   /   {self.zoom:.2g}× fit"
         hud = canvas.create_text(16,12,anchor="nw",fill=TEXT,text=label,font=(self.family,9,"bold"),tags="overlay")
@@ -903,6 +1031,7 @@ class App:
         if self.drag is not None:
             x,y,(px,py) = self.drag
             self.pan = (px+event.x-x,py+event.y-y)
+            self.session_change()
             self.schedule()
         return "break"
 
@@ -917,6 +1046,7 @@ class App:
             y = event.y - self.canvas.winfo_height()/2
             self.pan = (x-(x-self.pan[0])*r,y-(y-self.pan[1])*r)
             self.zoom = next_zoom
+            self.session_change()
             self.schedule()
         else:
             self.set_slice(int(self.slice_var.get())+direction*(5 if event.state & 1 else 1))
@@ -932,6 +1062,8 @@ class App:
         self.draw_now()
         if event.state & 1:
             return self.pan_start(event)
+        if self.batch_config is not None:
+            return self.lasso_start(event)
         xyz = self.picked_xyz(event)
         if xyz is None:
             return
@@ -951,6 +1083,9 @@ class App:
                 self.cross[PLANES[self.plane.get()][2]] = int(self.slice_var.get())
                 label = self.project.species_label(self.project.classes[self.selected])
                 self.status.set(f"{label} at " + ", ".join(f"{x:.1f}" for x in pt) + " voxels")
+                if self.review_queue:
+                    self.review_queue.current = self.selected
+            self.refresh_review_summary()
             self.schedule()
             return
         if not self.project:
@@ -991,6 +1126,10 @@ class App:
         self.changed()
 
     def right_click(self,event):
+        if self.batch_config is not None:
+            self.finish_batch_mode()
+            self.status.set("Lasso canceled.")
+            return
         self.draw_now()
         self.remove(self.nearest(event))
 
@@ -1019,6 +1158,7 @@ class App:
         self.point_cache = None
         self.visible = []
         self.refresh_list(redraw=False)
+        self.refresh_review_summary()
         self.schedule()
 
     def undo(self):
@@ -1034,6 +1174,448 @@ class App:
             self.selected = None
             self.status.set("Redid last edit (across all tomograms).")
             self.changed()
+
+    def session_change(self, force=False):
+        if self.project and (force or self.session_path):
+            self.session_dirty = True
+
+    def toggle_details(self):
+        self.session_change()
+        self.schedule()
+
+    def selected_centre(self):
+        if self.selected is None or not self.volume or not self.transform:
+            return None
+        ids, centres = self.get_points()
+        j = int(np.searchsorted(ids,self.selected))
+        return centres[j] if j < len(ids) and ids[j] == self.selected else None
+
+    def sync_details(self):
+        centre = self.selected_centre() if self.detail_enabled.get() and self.mode.get()=="Inspect" else None
+        if centre is not None:
+            if not self.details.winfo_manager():
+                self.details.pack(fill="y",side="right",before=self.canvas,padx=(5,0))
+            self.details.update_view(self.volume,centre,invert=self.invert.get(),contrast=self.window.get())
+        elif self.details.winfo_manager():
+            self.details.pack_forget()
+            self.details.update_view(None,None)
+
+    def toggle_review_panel(self):
+        if self.review_enabled.get():
+            self.review_panel.pack(fill="x",before=self.viewport,pady=(0,5))
+        else:
+            self.review_panel.pack_forget()
+        self.session_change()
+        self.refresh_review_summary()
+        self.schedule()
+
+    def review_settings_changed(self):
+        if hasattr(self,"review_panel"):
+            self.session_change(force=bool(self.review_queue and self.review_queue.marks))
+            self.refresh_review_summary()
+
+    def review_scope(self):
+        if self.review_panel.scope.get() == "All tomograms":
+            return None
+        return self.entries.get(self.active,(None,None))[0]
+
+    def refresh_review_summary(self):
+        if not self.review_queue or not self.review_enabled.get():
+            return
+        scope = self.review_scope()
+        if scope is None and self.review_panel.scope.get() != "All tomograms":
+            self.review_panel.set_summary("Choose a matched tomogram to begin review.")
+            return
+        q = self.review_queue
+        c = q.counts(scope)
+        text = f"{c['pending']:,} pending  /  {c['keep']:,} keep  /  {c['reject']:,} reject  /  {c['unsure']:,} unsure"
+        if self.selected is not None and self.selected in self.project.rows:
+            score = q.score_value(self.selected,self.review_panel.score.get())
+            label = q.marks.get(self.selected,"pending").title()
+            text += f"  |  Selected: {label}"
+            if score is not None:
+                text += f"  ({score:.6g})"
+        self.review_panel.set_summary(text)
+
+    def review_step(self,direction):
+        if not self.review_queue or not self.volume and self.review_panel.scope.get() != "All tomograms":
+            self.status.set("Open a STAR and tomogram folder to review picks.")
+            return None
+        scope = self.review_scope()
+        if scope is None and self.review_panel.scope.get() != "All tomograms":
+            self.status.set("Choose a matched tomogram to start review.")
+            return None
+        q = self.review_queue
+        settings = self.review_panel.settings()
+        eligible = {n for (n,p) in self.entries.values() if n and p}
+        opted_cutoff = settings["cutoff"].strip() if settings["score"] != NO_SCORE else ""
+        if self.batch_config is not None:
+            self.finish_batch_mode()
+        skipped = set()
+        try:
+            while True:
+                i = q.step(direction,tomo=scope,score=settings["score"],cutoff=opted_cutoff or None,
+                           pending_only=settings["pending_only"],eligible_tomos=eligible)
+                if i is None or i in skipped or len(skipped)>=100:
+                    message = "No reviewable picks remain for these settings."
+                    if skipped:
+                        message += " Some picks are outside or lack a readable reconstruction."
+                    self.status.set(message)
+                    return None
+                if self.jump_to_particle(i):
+                    self.refresh_review_summary()
+                    return i
+                skipped.add(i)
+        except ValueError as exc:
+            self.status.set(str(exc))
+            return None
+
+    def jump_to_particle(self,i):
+        if not self.project or i not in self.project.rows:
+            return False
+        key = ("star",self.project.by_id[i])
+        if key not in self.entries or not self.entries[key][1]:
+            return False
+        if key != self.active:
+            self.remember()
+            self.activate(key)
+        if not self.volume or not self.transform:
+            return False
+        ids,centres = self.get_points()
+        j = int(np.searchsorted(ids,i))
+        if j >= len(ids) or ids[j] != i:
+            return False
+        pt = centres[j]
+        if not np.all((pt>=-.5)&(pt<self.volume.dims-.5)):
+            return False
+        self.mode.set("Inspect")
+        self.selected = i
+        self.review_queue.current = i
+        if self.only_species.get() and self.project.classes[i] != self.species_id:
+            self.only_species.set(False)
+        self.show_marks.set(True)
+        self.cross = np.clip(pt,0,self.volume.dims-1).copy()
+        normal = PLANES[self.plane.get()][2]
+        self.set_slice(round(float(self.cross[normal])))
+        if self.zoom>1 or self.pan!=(0.,0.):
+            self.pending_focus = self.cross.copy()
+        self.session_change()
+        self.status.set("Reviewing " + self.project.by_id[i] + "  |  " +
+                        ", ".join(f"{n:.1f}" for n in pt) + " voxels")
+        self.schedule()
+        return True
+
+    def review_mark(self,label):
+        if not self.review_queue or self.selected is None or self.selected not in self.project.rows:
+            self.status.set("Select a pick or use Next in the review queue first.")
+            return False
+        updated = self.review_queue.mark(self.selected,label)
+        if updated:
+            self.session_change(force=True)
+            self.status.set(("Marked " + label) if label else "Review mark cleared.")
+            self.refresh_review_summary()
+            self.schedule()
+        if updated and label and self.review_panel.advance.get():
+            self.review_step(1)
+        return updated
+
+    def remove_rejected(self):
+        if not self.review_queue:
+            return
+        scope = self.review_scope()
+        if scope is None and self.review_panel.scope.get() != "All tomograms":
+            self.status.set("Choose a matched tomogram or switch the review scope to All tomograms.")
+            return
+        ids = self.review_queue.rejected(scope)
+        if not ids:
+            self.status.set("No rejected picks in the selected review scope.")
+            return
+        scope_text = scope if scope else "all tomograms"
+        if not messagebox.askyesno("Remove rejected picks",
+                f"Remove {len(ids):,} rejected picks from {scope_text}? One Undo reverses this batch.",parent=self.root):
+            return
+        count = self.project.remove_many(ids)
+        if self.selected not in self.project.rows:
+            self.selected = None
+        self.status.set(f"Removed {count:,} rejected picks. Ctrl+Z to undo.")
+        self.changed()
+
+    def set_tomo_reviewed(self):
+        name = self.entries.get(self.active,(None,None))[0]
+        if not self.project or not name:
+            return
+        if self.tomo_reviewed.get():
+            self.reviewed_tomos.add(name)
+        else:
+            self.reviewed_tomos.discard(name)
+        self.session_change(force=True)
+        self.refresh_list()
+
+    def start_batch(self):
+        if not self.project or not self.volume or not self.transform or not self.entries[self.active][0]:
+            self.status.set("Choose a matched tomogram before using the lasso.")
+            return
+        if self.batch_config is not None:
+            self.finish_batch_mode()
+            self.status.set("Lasso canceled.")
+            return
+        species = self.species_id
+        response = BatchDialog(self.root,self.project.species_label(species)).result
+        if not response:
+            return
+        scope,action = response
+        self.show_marks.set(True)
+        self.batch_config = (scope,action,species)
+        self.schedule()
+        self.lasso_btn.configure(text="Cancel lasso")
+        self.batch_text.set(dict(LASSO_SCOPES)[scope])
+        self.status.set("Drag around the picks, then release to preview. Esc cancels.")
+        self.canvas.focus_set()
+
+    def finish_batch_mode(self):
+        self.batch_config = self.lasso = None
+        self.batch_preview.clear()
+        if hasattr(self,"canvas"):
+            self.canvas.delete("lasso")
+            self.lasso_btn.configure(text="Lasso...")
+            self.batch_text.set("")
+            self.schedule()
+
+    def scene_key(self):
+        return (self.active,self.plane.get(),int(self.slice_var.get()),self.zoom,self.pan,
+                self.offset,self.scale,self.canvas.winfo_width(),self.canvas.winfo_height(),
+                self.only_species.get(),self.species_id,self.apply_origins.get(),id(self.transform),
+                self.depth.get(),self.show_marks.get(),self.project.mark if self.project else 0)
+
+    def lasso_start(self,event):
+        self.canvas.delete("lasso")
+        self.lasso = (self.scene_key(),[(event.x,event.y)])
+        return "break"
+
+    def lasso_move(self,event):
+        if self.lasso is None:
+            return
+        _,points = self.lasso
+        if math.hypot(event.x-points[-1][0],event.y-points[-1][1]) < 3 or len(points)>=4000:
+            return "break"
+        pair = event.x,event.y
+        self.canvas.create_line(*points[-1],*pair,fill=TEAL,width=2,tags="lasso")
+        points.append(pair)
+        return "break"
+
+    def lasso_finish(self,event):
+        if self.lasso is None or self.batch_config is None:
+            return
+        scene,polygon = self.lasso
+        self.lasso = None
+        if (event.x,event.y)!=polygon[-1]:
+            polygon.append((event.x,event.y))
+        self.draw_now()
+        if scene != self.scene_key() or len(polygon)<3:
+            self.finish_batch_mode()
+            self.status.set("Lasso not applied. Keep the view still and draw a closed area.")
+            return "break"
+        scope,action,species = self.batch_config
+        ids,xyz = self.get_points()
+        if self.only_species.get():
+            mask = np.array([self.project.classes[int(i)] == self.species_id for i in ids],dtype=bool)
+            ids,xyz = ids[mask],xyz[mask]
+        try:
+            depth = max(0,int(self.depth.get()))
+        except ValueError:
+            depth = 1
+        selected = lasso_ids(ids,xyz,polygon,axes=PLANES[self.plane.get()],slice_index=int(self.slice_var.get()),
+                            scope=scope,depth=depth,dims=self.volume.dims,offset=self.offset,scale=self.scale,
+                            viewport=(self.canvas.winfo_width(),self.canvas.winfo_height()))
+        if action == "assign":
+            selected = [int(i) for i in selected if self.project.classes[int(i)] != species]
+        if len(selected)==0:
+            self.finish_batch_mode()
+            self.status.set("No picks would change inside the lasso.")
+            return "break"
+        self.batch_preview = set(map(int,selected))
+        self.canvas.create_line(*(v for pair in polygon+[polygon[0]] for v in pair),fill=TEAL,width=2,tags="lasso")
+        self.schedule()
+        self.draw_now()
+        self.canvas.tag_raise("lasso")
+        verb = "Remove" if action=="remove" else "Reassign"
+        label = f" to {self.project.species_label(species)}" if action=="assign" else ""
+        scope_label = dict(LASSO_SCOPES)[scope]
+        accept = messagebox.askyesno("Confirm lasso edit",
+                     f"{verb} {len(selected):,} picks{label}?\nScope: {scope_label}.\nOne Undo reverses the batch.",
+                     parent=self.root)
+        self.finish_batch_mode()
+        if accept:
+            count = (self.project.remove_many(selected) if action=="remove"
+                     else self.project.assign_many(selected,species))
+            if self.selected not in self.project.rows:
+                self.selected = None
+            self.status.set(f"{verb} batch applied to {count:,} picks. Ctrl+Z to undo.")
+            self.changed()
+        else:
+            self.status.set("Lasso edit canceled; no picks changed.")
+        return "break"
+
+    def session_state(self):
+        self.remember()
+        views, mappings = {},{}
+        def relative(path):
+            if self.folder and path:
+                try:
+                    return path.relative_to(self.folder).as_posix()
+                except ValueError:
+                    pass
+            return None
+        for p,d in self.views.items():
+            n = relative(p)
+            if n:
+                views[n] = d
+        for name,path in self.overrides.items():
+            n = relative(path)
+            if n:
+                mappings[name] = n
+        active = None
+        if self.active:
+            active = list(self.active) if self.active[0]=="star" else ["file",relative(self.active[1])]
+        return {"views":views,"mappings":mappings,"active":active,"selected":self.selected,
+                "species":self.species_id,"only_species":self.only_species.get(),
+                "review_ui":self.review_panel.settings(),"review_panel":self.review_enabled.get(),
+                "reviewed_tomograms":sorted(self.reviewed_tomos),"linked_views":self.detail_enabled.get(),
+                "linked_thickness":self.details.thickness.get(),"apply_origins":self.apply_origins.get(),
+                "contrast":self.window.get(),"invert":self.invert.get(),"markers":self.show_marks.get(),
+                "depth":self.depth.get(),"mode":self.mode.get()}
+
+    def save_session(self,ask=False):
+        if not self.project:
+            self.status.set("Open a STAR before saving a curation session.")
+            return False
+        path = self.session_path
+        if ask or not path:
+            path = filedialog.asksaveasfilename(parent=self.root,title="Save curation session",
+                initialdir=str(self.project.path.parent),initialfile=self.project.path.stem+".curation.json",
+                defaultextension=".curation.json",filetypes=[("Curation sessions","*.json")])
+        if not path:
+            return False
+        try:
+            save_session(path,self.project,self.folder,reviews=self.review_queue.marks,state=self.session_state())
+        except (OSError,ValueError) as exc:
+            messagebox.showerror("Could not save session",str(exc),parent=self.root)
+            return False
+        self.session_path = Path(path)
+        self.session_saved_mark = self.project.mark
+        self.session_dirty = False
+        self.status.set(f"Saved curation session {self.session_path.name}. No STAR was overwritten.")
+        return True
+
+    def open_session(self,path=None,*,source_override=None,folder_override=None):
+        path = path or filedialog.askopenfilename(parent=self.root,title="Open curation session",
+                              filetypes=[("Curation sessions","*.json")])
+        if not path or not self.confirm_discard():
+            return False
+        try:
+            source,folder = read_session_paths(path)
+            if not source_override and not source.is_file():
+                source_override = filedialog.askopenfilename(parent=self.root,title="Locate the original STAR",
+                                                              filetypes=[("STAR files","*.star")])
+                if not source_override:
+                    return False
+            if not folder_override and folder and not folder.is_dir():
+                folder_override = filedialog.askdirectory(parent=self.root,title="Locate the tomogram folder")
+                if not folder_override:
+                    return False
+            result = load_session(path,source_override=source_override,folder_override=folder_override)
+            sampling = StarSampling(result.project.text)
+        except (OSError,ValueError) as exc:
+            messagebox.showerror("Could not open session",str(exc),parent=self.root)
+            return False
+        self.init_project(result.project,sampling)
+        self.folder = result.folder
+        self.review_queue.restore(result.reviews)
+        d = result.state
+
+        def mapping(key):
+            value = d.get(key)
+            return value if isinstance(value,dict) else {}
+
+        def vector(value,n):
+            if not isinstance(value,(list,tuple)) or len(value)!=n:
+                return None
+            try:
+                a = np.array(value,dtype=float)
+                return a if a.shape==(n,) and np.isfinite(a).all() else None
+            except (TypeError,ValueError):
+                return None
+
+        def local_file(name):
+            if not isinstance(name,str) or not name or not self.folder:
+                return None
+            p = (self.folder/name).resolve()
+            return p if p.is_relative_to(self.folder) and p.is_file() and p.suffix.lower() in VOLUME_EXTENSIONS else None
+
+        for filename,view in mapping("views").items():
+            f = local_file(filename)
+            if f is None or not isinstance(view,dict):
+                continue
+            dst = self.views.setdefault(f,{})
+            for k,n in (("cross",3),("pan",2),("volume_override",3),("coordinate_override",3),
+                        ("factor_override",3),("legacy_origin_override",3)):
+                value = vector(view.get(k),n)
+                if value is not None and (not k.endswith("_override") or np.all(value>0)):
+                    dst[k] = tuple(value) if k=="pan" else value
+            if isinstance(view.get("plane"),str) and view["plane"] in PLANES:
+                dst["plane"] = view["plane"]
+            zoom = view.get("zoom",1)
+            if isinstance(zoom,(int,float)) and .25<=zoom<=40:
+                dst["zoom"] = float(zoom)
+            dst["base"] = 1 if view.get("base")==1 else 0
+        used = set()
+        for name,filename in mapping("mappings").items():
+            f = local_file(filename)
+            if f and f not in used and name.strip():
+                self.project.names.add(name)
+                self.overrides[name] = f
+                used.add(f)
+        marked = d.get("reviewed_tomograms",[])
+        if isinstance(marked,list):
+            self.reviewed_tomos = {x for x in marked if isinstance(x,str) and x in self.project.names}
+        species = d.get("species",0)
+        self.species_id = species if type(species) is int and species in self.project.species else 0
+        self.refresh_species()
+        self.only_species.set(d.get("only_species") is True)
+        self.review_panel.restore(mapping("review_ui"))
+        self.review_enabled.set(d.get("review_panel") is True)
+        self.toggle_review_panel()
+        self.detail_enabled.set(d.get("linked_views") is not False)
+        thickness = d.get("linked_thickness")
+        if thickness in ("1","3","5","7",1,3,5,7):
+            self.details.set_thickness(int(thickness))
+        self.apply_origins.set(d.get("apply_origins") is not False)
+        contrast = d.get("contrast")
+        self.window.set(float(contrast) if isinstance(contrast,(int,float)) and .55<=contrast<=6 else 2.8)
+        self.invert.set(d.get("invert") is True)
+        self.show_marks.set(d.get("markers") is not False)
+        depth = str(d.get("depth","1"))
+        self.depth.set(depth if depth.isdecimal() and len(depth)<=3 and int(depth)<=100 else "1")
+        mode = d.get("mode")
+        self.mode.set(mode if mode in ("Inspect","Add","Remove","Assign") else "Inspect")
+        entry = d.get("active")
+        prefer = None
+        if isinstance(entry,list) and len(entry)==2 and isinstance(entry[1],str):
+            if entry[0]=="star":
+                prefer = ("star",entry[1])
+            elif entry[0]=="file" and (f := local_file(entry[1])):
+                prefer = ("file",f)
+        self.rebuild(prefer=prefer)
+        i = d.get("selected")
+        if type(i) is int and i in self.project.rows and self.project.by_id[i]==self.entries.get(self.active,(None,None))[0]:
+            self.selected = self.review_queue.current = i
+            self.refresh_review_summary()
+        self.session_path = Path(path)
+        self.session_saved_mark = self.project.mark
+        self.session_dirty = False
+        self.status.set(f"Resumed curation session {self.session_path.name}.")
+        self.schedule()
+        return True
 
     def save(self,ask=False):
         if not self.project:
@@ -1053,6 +1635,7 @@ class App:
             messagebox.showerror("Could not save STAR",str(e),parent=self.root)
             return False
         self.last_output = path
+        self.session_change()
         self.status.set(f"Saved {Path(path).name} | {len(self.project.rows):,} particles across all tomograms")
         self.summary()
         return True
@@ -1062,6 +1645,21 @@ class App:
                 or event.state & 4):
             return
         k = event.keysym.lower()
+        if k == "escape" and self.batch_config is not None:
+            self.finish_batch_mode()
+            self.status.set("Lasso canceled.")
+            return "break"
+        if self.batch_config is not None and k!="l":
+            return "break"
+        if k in {"bracketleft","bracketright","k","r","u"} and self.review_enabled.get():
+            if k in {"bracketleft","bracketright"}:
+                self.review_step(-1 if k=="bracketleft" else 1)
+            else:
+                self.review_mark({"k":"keep","r":"reject","u":"unsure"}[k])
+            return "break"
+        if k=="l":
+            self.start_batch()
+            return "break"
         modes = {"i":"Inspect","a":"Add","d":"Remove","c":"Assign"}
         if k in modes:
             self.mode.set(modes[k])
