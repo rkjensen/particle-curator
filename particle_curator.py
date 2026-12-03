@@ -1,4 +1,5 @@
 """Particle Curator desktop application. Run: python particle_curator.py"""
+from collections import OrderedDict
 from pathlib import Path
 import argparse
 import math
@@ -10,14 +11,17 @@ from PIL import Image, ImageTk
 from model import StarProject, Transform, Volume, VOLUME_EXTENSIONS, match_volumes, stem
 from sampling import StarSampling
 
-BG = "#111923"
-PANEL = "#192531"
-PLOT = "#0b1118"
-TEXT = "#e7f0f9"
-DIM = "#a8bbce"
-TEAL = "#5ce0cb"
+BG = "#10151e"
+PANEL = "#171f2b"
+SURFACE = "#202c3b"
+EDGE = "#304054"
+PLOT = "#0b1017"
+TEXT = "#eef3fa"
+DIM = "#a8b7ca"
+TEAL = "#63dfc9"
 PINK = "#fca5c3"
 GOLD = "#ffcf73"
+CACHE_BYTES = 32 * 1024 * 1024
 SPECIES_COLORS = ("#81caff","#ffd36c","#f690ef","#a5ec79","#ffa176","#b5a8ff","#77e5d7","#ff87a3")
 PLANES = {"XY": (0,1,2), "XZ": (0,2,1), "YZ": (1,2,0)}
 
@@ -111,8 +115,8 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("Particle Curator")
-        root.geometry("1280x810")
-        root.minsize(890, 610)
+        root.geometry("1320x840")
+        root.minsize(980, 670)
         root.configure(bg=BG)
         self.project = self.folder = self.active = self.volume = self.transform = None
         self.star_sampling = self.sampling = None
@@ -129,7 +133,12 @@ class App:
         self.zoom = 1.
         self.pan = (0.,0.)
         self.cross = np.zeros(3)
-        self.pending = self.gray_cache = self.point_cache = None
+        self.pending = self.point_cache = self.viewport_key = None
+        self.gray_cache = OrderedDict()
+        self.gray_cache_bytes = 0
+        self.photo = None
+        self.dataset_count = tk.StringVar(value="0 volumes")
+        self.save_state = tk.StringVar(value="NO PROJECT")
         self.transform_error = ""
         self.show_marks = tk.BooleanVar(value=True)
         self.invert = tk.BooleanVar(value=False)
@@ -161,50 +170,104 @@ class App:
     def init_style(self):
         s = ttk.Style(self.root)
         s.theme_use("clam")
-        s.configure(".",background=BG,foreground=TEXT,fieldbackground=PANEL,
-                    bordercolor=BG, lightcolor=PANEL,darkcolor=PANEL,font=(self.family,10))
-        s.configure("TButton",background=PANEL,padding=(10,6))
-        s.configure("Accent.TButton",background="#176d66",foreground="#ffffff")
-        s.map("TButton",background=[("active","#2a4357"),("disabled","#1a222b")])
-        s.configure("Title.TLabel",font=(self.family,18,"bold"),foreground=TEXT)
+        s.configure(".",background=BG,foreground=TEXT,fieldbackground=SURFACE,
+                    bordercolor=EDGE, lightcolor=PANEL,darkcolor=PANEL,
+                    focuscolor=TEAL,font=(self.family,10))
+        s.configure("Card.TFrame",background=PANEL)
+        s.configure("Card.TLabel",background=PANEL,foreground=TEXT)
         s.configure("Dim.TLabel",foreground=DIM)
-        s.configure("TEntry",insertcolor=TEXT)
-        s.configure("TCombobox",arrowcolor=TEXT)
-        s.map("TCombobox",fieldbackground=[("readonly",PANEL)],foreground=[("readonly",TEXT)])
-        s.configure("Treeview",rowheight=27,background=PANEL,fieldbackground=PANEL)
-        s.configure("Treeview.Heading",background="#233443",padding=(4,4))
-        s.map("Treeview",background=[("selected","#1b645f")],foreground=[("selected","white")])
-        s.configure("TRadiobutton",padding=(6,4))
+        s.configure("CardDim.TLabel",background=PANEL,foreground=DIM)
+        s.configure("Title.TLabel",font=(self.family,18,"bold"),foreground=TEXT)
+        s.configure("ViewTitle.TLabel",font=(self.family,15,"bold"),foreground=TEXT)
+        s.configure("Eyebrow.TLabel",font=(self.family,8,"bold"),foreground=DIM)
+        s.configure("CardEyebrow.TLabel",background=PANEL,font=(self.family,8,"bold"),foreground=DIM)
+        s.configure("State.TLabel",background=SURFACE,font=(self.family,8,"bold"),foreground=TEAL,
+                    padding=(8,4))
+        s.configure("TButton",background=SURFACE,padding=(10,6),borderwidth=1)
+        s.map("TButton",background=[("pressed","#33465c"),("active","#2a3a50"),
+                                     ("disabled",PANEL)],foreground=[("disabled","#71829a")])
+        s.configure("Small.TButton",padding=(7,4),width=0)
+        s.configure("Accent.TButton",background=TEAL,foreground="#0c2420",font=(self.family,10,"bold"))
+        s.map("Accent.TButton",background=[("pressed","#46bda8"),("active","#91f0df"),
+                                            ("disabled",SURFACE)],
+              foreground=[("disabled","#71829a"),("!disabled","#0c2420")])
+        s.configure("TEntry",insertcolor=TEXT,padding=(7,5))
+        s.configure("TCombobox",arrowcolor=TEXT,padding=(4,3))
+        s.map("TCombobox",fieldbackground=[("readonly",SURFACE)],foreground=[("readonly",TEXT)])
+        s.configure("Treeview",rowheight=31,background=PANEL,fieldbackground=PANEL)
+        s.configure("Treeview.Heading",background=SURFACE,foreground=DIM,font=(self.family,9,"bold"),padding=(8,6))
+        s.map("Treeview",background=[("selected","#214b4a")],foreground=[("selected","#bafff2")])
+        s.configure("Vertical.TScrollbar",background=SURFACE,troughcolor=PANEL,
+                    arrowcolor=DIM,bordercolor=PANEL)
+        s.configure("Horizontal.TScale",background="#4fa99b",troughcolor=SURFACE,bordercolor=SURFACE)
+        s.configure("TCheckbutton",background=PANEL,indicatorcolor=SURFACE,indicatormargin=(1,1,6,1))
+        s.map("TCheckbutton",indicatorcolor=[("selected","#49af9e")],background=[("active",PANEL)])
+        # Use the button layout for native radio controls: it retains focus and keyboard
+        # semantics without the old radio indicator next to each editing tool.
+        s.layout("Tool.TRadiobutton",s.layout("TButton"))
+        s.configure("Tool.TRadiobutton",background=SURFACE,padding=(8,4),width=0,borderwidth=1)
+        s.map("Tool.TRadiobutton",
+              background=[("selected","#234e4b"),("active","#2a3a50"),("!selected",SURFACE)],
+              foreground=[("selected","#a9faeb"),("!selected",TEXT)],
+              bordercolor=[("selected","#41998d"),("!selected",EDGE)])
+        self.root.option_add("*TCombobox*Listbox.background",SURFACE)
+        self.root.option_add("*TCombobox*Listbox.foreground",TEXT)
+        self.root.option_add("*TCombobox*Listbox.selectBackground","#214b4a")
+        self.root.option_add("*TCombobox*Listbox.selectForeground",TEXT)
 
     def build(self):
-        header = ttk.Frame(self.root,padding=(14,11))
+        header = ttk.Frame(self.root,padding=(16,12))
         header.pack(fill="x")
-        ttk.Label(header,text="Particle Curator",style="Title.TLabel").pack(side="left",padx=(0,20))
-        ttk.Button(header,text="Open STAR…",command=self.open_star).pack(side="left",padx=3)
-        ttk.Button(header,text="Tomogram folder…",command=self.open_folder).pack(side="left",padx=3)
-        ttk.Button(header,text="Export by species…",command=self.export_species).pack(side="right",padx=3)
-        ttk.Button(header,text="Save as…",command=lambda:self.save(True)).pack(side="right",padx=3)
+        brand = tk.Canvas(header,width=37,height=37,bg=BG,highlightthickness=0)
+        brand.pack(side="left",padx=(0,10))
+        brand.create_polygon(18,1,32,8,36,19,30,32,18,36,6,30,1,18,7,6,fill="#183d39")
+        brand.create_oval(9,9,27,27,outline=TEAL,width=2)
+        brand.create_oval(15,15,21,21,fill=TEAL,outline="")
+        brand.create_line(18,5,18,11,fill=TEAL,width=1)
+        brand.create_line(18,25,18,31,fill=TEAL,width=1)
+        brand.create_line(5,18,11,18,fill=TEAL,width=1)
+        brand.create_line(25,18,31,18,fill=TEAL,width=1)
+        identity = ttk.Frame(header)
+        identity.pack(side="left",padx=(0,18))
+        ttk.Label(identity,text="Particle Curator",style="Title.TLabel").pack(anchor="w")
+        ttk.Label(identity,text="CRYO-ET  /  CURATION",style="Eyebrow.TLabel").pack(anchor="w")
+        ttk.Button(header,text="Open STAR...",command=self.open_star).pack(side="left",padx=3)
+        ttk.Button(header,text="Tomogram folder...",command=self.open_folder).pack(side="left",padx=3)
         self.save_btn = ttk.Button(header,text="Save STAR",style="Accent.TButton",command=self.save)
-        self.save_btn.pack(side="right",padx=3)
+        self.save_btn.pack(side="right",padx=(5,0))
+        self.export_menu = tk.Menu(self.root,tearoff=False,bg=SURFACE,fg=TEXT,
+                                   activebackground="#214b4a",activeforeground=TEXT)
+        self.export_menu.add_command(label="Save combined STAR as...",command=lambda:self.save(True))
+        self.export_menu.add_command(label="Export one STAR per species...",command=self.export_species)
+        more = ttk.Menubutton(header,text="Export",menu=self.export_menu,padding=(8,6))
+        more.pack(side="right",padx=3)
         ttk.Separator(self.root).pack(fill="x")
+
         body = ttk.Panedwindow(self.root,orient="horizontal")
-        body.pack(fill="both",expand=True,padx=12,pady=10)
-        side = ttk.Frame(body,width=285,padding=(0,0,9,0))
+        body.pack(fill="both",expand=True,padx=14,pady=(12,9))
+        side = ttk.Frame(body,width=278,padding=(12,11),style="Card.TFrame")
         side.pack_propagate(False)
         body.add(side,weight=0)
-        view = ttk.Frame(body,padding=(9,0,0,0))
+        view = ttk.Frame(body,padding=(10,0,0,0))
         body.add(view,weight=1)
-        ttk.Label(side,text="TOMOGRAMS",style="Dim.TLabel").pack(anchor="w",pady=(0,5))
-        search = ttk.Entry(side,textvariable=self.query)
-        search.pack(fill="x",pady=(0,7))
+        side_head = ttk.Frame(side,style="Card.TFrame")
+        side_head.pack(fill="x",pady=(0,8))
+        ttk.Label(side_head,text="TOMOGRAMS",style="CardEyebrow.TLabel").pack(side="left")
+        ttk.Label(side_head,textvariable=self.dataset_count,style="CardDim.TLabel").pack(side="right")
+        searchbar = ttk.Frame(side,style="Card.TFrame")
+        searchbar.pack(fill="x",pady=(0,4))
+        self.search = ttk.Entry(searchbar,textvariable=self.query)
+        self.search.pack(side="left",fill="x",expand=True)
+        ttk.Button(searchbar,text="Clear",style="Small.TButton",command=lambda:self.query.set("")).pack(side="right",padx=(4,0))
+        ttk.Label(side,text="Filter by name or file",style="CardDim.TLabel").pack(anchor="w",pady=(0,8))
         self.query.trace_add("write",lambda *a:self.refresh_list())
-        listbox = ttk.Frame(side)
+        listbox = ttk.Frame(side,style="Card.TFrame")
         listbox.pack(fill="both",expand=True)
         self.tree = ttk.Treeview(listbox,columns=("count",),selectmode="browse")
         self.tree.heading("#0",text="Name / file",anchor="w")
         self.tree.heading("count",text="Picks")
-        self.tree.column("#0",width=200,minwidth=110,stretch=True)
-        self.tree.column("count",width=58,minwidth=48,anchor="e",stretch=False)
+        self.tree.column("#0",width=169,minwidth=100,stretch=True)
+        self.tree.column("count",width=52,minwidth=47,anchor="e",stretch=False)
         sy = ttk.Scrollbar(listbox,orient="vertical",command=self.tree.yview)
         self.tree.configure(yscrollcommand=sy.set)
         sy.pack(side="right",fill="y")
@@ -212,36 +275,49 @@ class App:
         self.tree.bind("<<TreeviewSelect>>",self.select_entry)
         self.tree.tag_configure("missing",foreground=GOLD)
         self.tree.tag_configure("new",foreground=DIM)
-        ttk.Label(side,textvariable=self.info,style="Dim.TLabel",wraplength=260).pack(anchor="w",pady=(8,4))
-        ttk.Button(side,text="Match volume / set STAR name…",command=self.map_volume).pack(fill="x")
+        project_panel = ttk.Frame(side,style="Card.TFrame")
+        # Give the search and matching controls priority when the window is short.
+        project_panel.pack(fill="x",before=listbox,side="bottom")
+        ttk.Separator(project_panel).pack(fill="x",pady=(8,7))
+        ttk.Label(project_panel,text="PROJECT",style="CardEyebrow.TLabel").pack(anchor="w")
+        ttk.Label(project_panel,textvariable=self.info,style="CardDim.TLabel",wraplength=240).pack(anchor="w",pady=(3,8))
+        ttk.Button(project_panel,text="Match volume / set STAR name...",command=self.map_volume).pack(fill="x")
         title = ttk.Frame(view)
         title.pack(fill="x")
-        ttk.Label(title,textvariable=self.head,font=(self.family,13,"bold")).pack(side="left")
+        ttk.Label(title,textvariable=self.save_state,style="State.TLabel").pack(side="right",padx=(4,1))
+        ttk.Label(title,textvariable=self.head,style="ViewTitle.TLabel").pack(side="left",fill="x",expand=True)
         ttk.Label(view,textvariable=self.coord,style="Dim.TLabel").pack(anchor="w",pady=(3,0))
         self.sampling_label = ttk.Label(view,textvariable=self.sampling_note,style="Dim.TLabel")
-        self.sampling_label.pack(anchor="w",fill="x",pady=(1,3))
+        self.sampling_label.pack(anchor="w",fill="x",pady=(1,6))
         self.sampling_label.bind("<Configure>",lambda e:self.sampling_label.configure(wraplength=max(e.width,320)))
-        tools = ttk.Frame(view)
-        tools.pack(fill="x",pady=(1,5))
-        for mode,txt in (("Inspect","Inspect [I]"),("Add","Add [A]"),("Remove","Remove [D]"),("Assign","Assign [C]")):
-            ttk.Radiobutton(tools,text=txt,variable=self.mode,value=mode).pack(side="left")
-        ttk.Button(tools,text="Undo",command=self.undo).pack(side="left",padx=(8,3))
-        ttk.Button(tools,text="Redo",command=self.redo).pack(side="left",padx=3)
-        ttk.Button(tools,text="Pixel size…",command=self.coordinates).pack(side="right",padx=3)
-        ttk.Button(tools,text="Fit",command=self.fit).pack(side="right",padx=3)
-        species_bar = ttk.Frame(view)
-        species_bar.pack(fill="x",pady=(0,5))
-        ttk.Label(species_bar,text="Active species").pack(side="left")
+        tools = ttk.Frame(view,style="Card.TFrame",padding=(7,5))
+        tools.pack(fill="x",pady=(0,1))
+        for mode,txt in (("Inspect","Inspect  I"),("Add","Add  A"),("Remove","Remove  D"),("Assign","Assign  C")):
+            ttk.Radiobutton(tools,text=txt,style="Tool.TRadiobutton",variable=self.mode,value=mode).pack(side="left",padx=(0,3))
+        self.undo_btn = ttk.Button(tools,text="Undo",style="Small.TButton",command=self.undo)
+        self.undo_btn.pack(side="left",padx=(6,3))
+        self.redo_btn = ttk.Button(tools,text="Redo",style="Small.TButton",command=self.redo)
+        self.redo_btn.pack(side="left")
+        ttk.Button(tools,text="Pixel size...",style="Small.TButton",command=self.coordinates).pack(side="right",padx=(4,0))
+        ttk.Button(tools,text="Fit",style="Small.TButton",command=self.fit).pack(side="right")
+
+        species_bar = ttk.Frame(view,style="Card.TFrame",padding=(8,4))
+        species_bar.pack(fill="x",pady=(0,6))
+        self.species_icon = tk.Canvas(species_bar,width=18,height=20,bg=PANEL,highlightthickness=0)
+        self.species_icon.pack(side="left",padx=(0,3))
+        self.species_dot = self.species_icon.create_oval(5,6,13,14,outline="",fill=TEAL)
+        ttk.Label(species_bar,text="Active species",style="Card.TLabel").pack(side="left")
         self.species_box = ttk.Combobox(species_bar,textvariable=self.species_choice,
-                                       values=("Unassigned",),width=22,state="readonly")
+                                       values=("Unassigned",),width=16,state="readonly")
         self.species_box.pack(side="left",padx=5)
         self.species_box.bind("<<ComboboxSelected>>",self.select_species)
-        ttk.Button(species_bar,text="New…",command=self.new_species).pack(side="left",padx=2)
-        ttk.Button(species_bar,text="Rename…",command=lambda:self.new_species(True)).pack(side="left",padx=2)
+        ttk.Button(species_bar,text="New...",style="Small.TButton",command=self.new_species).pack(side="left",padx=2)
+        ttk.Button(species_bar,text="Rename...",style="Small.TButton",command=lambda:self.new_species(True)).pack(side="left",padx=2)
         ttk.Checkbutton(species_bar,text="Show only active",variable=self.only_species,
                         command=self.filter_species).pack(side="left",padx=(8,0))
         self.canvas = tk.Canvas(view,bg=PLOT,highlightthickness=0,cursor="crosshair",takefocus=True)
         self.canvas.pack(fill="both",expand=True)
+        self.base_image = self.canvas.create_image(0,0,anchor="nw")
         self.canvas.bind("<Configure>",lambda e:self.schedule())
         self.canvas.bind("<Button-1>",self.left_click)
         self.canvas.bind("<Button-3>",self.right_click)
@@ -253,33 +329,35 @@ class App:
         self.canvas.bind("<Motion>",self.hover)
         for sequence in ("<MouseWheel>","<Button-4>","<Button-5>"):
             self.canvas.bind(sequence,self.wheel)
-        nav = ttk.Frame(view)
-        nav.pack(fill="x",pady=(6,1))
-        box = ttk.Combobox(nav,textvariable=self.plane,values=list(PLANES),width=4,state="readonly")
-        box.pack(side="left",padx=(0,8))
-        box.bind("<<ComboboxSelected>>",self.change_plane)
+        nav = ttk.Frame(view,style="Card.TFrame",padding=(8,5))
+        nav.pack(fill="x",pady=(2,1))
+        ttk.Label(nav,text="PLANE",style="CardEyebrow.TLabel").pack(side="left",padx=(0,6))
+        for plane in PLANES:
+            ttk.Radiobutton(nav,text=plane,variable=self.plane,value=plane,style="Tool.TRadiobutton",
+                            command=self.change_plane).pack(side="left",padx=(0,3))
         self.slider = ttk.Scale(nav,from_=0,to=1,variable=self.slice_var,command=self.slide)
-        self.slider.pack(side="left",fill="x",expand=True)
-        self.slice_label = ttk.Label(nav,textvariable=self.slice_text,width=16,anchor="e")
+        self.slider.pack(side="left",fill="x",expand=True,padx=(12,5))
+        self.slice_label = ttk.Label(nav,textvariable=self.slice_text,width=12,anchor="e",style="Card.TLabel")
         self.slice_label.pack(side="right")
-        settings = ttk.Frame(view)
-        settings.pack(fill="x",pady=(5,3))
+        settings = ttk.Frame(view,style="Card.TFrame",padding=(8,5))
+        settings.pack(fill="x")
         ttk.Checkbutton(settings,text="Particles",variable=self.show_marks,command=self.schedule).pack(side="left")
-        ttk.Label(settings,text="Depth ±").pack(side="left",padx=(10,2))
-        depth = ttk.Spinbox(settings,from_=0,to=100,width=4,textvariable=self.depth,command=self.schedule)
+        ttk.Label(settings,text="Depth ±",style="CardDim.TLabel").pack(side="left",padx=(10,2))
+        depth = ttk.Spinbox(settings,from_=0,to=100,width=3,textvariable=self.depth,command=self.schedule)
         depth.pack(side="left")
         self.depth.trace_add("write",lambda *a:self.schedule())
-        ttk.Label(settings,text="voxels").pack(side="left",padx=(3,10))
-        ttk.Label(settings,text="Contrast").pack(side="left")
-        ttk.Scale(settings,from_=.55,to=6,variable=self.window,length=110,
+        ttk.Label(settings,text="voxels",style="CardDim.TLabel").pack(side="left",padx=(3,10))
+        ttk.Label(settings,text="Contrast",style="CardDim.TLabel").pack(side="left")
+        ttk.Scale(settings,from_=.55,to=6,variable=self.window,length=95,
                   command=lambda v:self.schedule()).pack(side="left",padx=6)
         ttk.Checkbutton(settings,text="Invert",variable=self.invert,command=self.schedule).pack(side="left")
-        ttk.Label(settings,textvariable=self.cursor,style="Dim.TLabel").pack(side="right")
-        foot = ttk.Frame(self.root,padding=(14,4,14,9))
-        foot.pack(fill="x")
-        ttk.Label(foot,textvariable=self.status,style="Dim.TLabel").pack(side="left")
-        ttk.Label(foot,text="Wheel: slice   •   Ctrl+wheel: zoom   •   Shift+drag: pan",
-                  style="Dim.TLabel").pack(side="right")
+        ttk.Label(settings,textvariable=self.cursor,style="CardDim.TLabel").pack(side="right")
+        foot = ttk.Frame(self.root,padding=(16,0,16,10))
+        foot.pack(fill="x",side="bottom",before=body)
+        ttk.Label(foot,text="Scroll: slice  /  Ctrl+scroll: zoom  /  Shift+drag: pan",
+                  style="Dim.TLabel").pack(side="right",padx=(10,0))
+        ttk.Label(foot,textvariable=self.status,style="Dim.TLabel").pack(side="left",fill="x",expand=True)
+        self.summary()
 
     def confirm_discard(self):
         if not self.project or not self.project.dirty:
@@ -312,7 +390,7 @@ class App:
         self.overrides, self.views = {}, {}
         self.active = None
         self.rebuild()
-        self.status.set(f"Loaded {self.project.path.name} • {len(self.project.rows):,} particles")
+        self.status.set(f"Loaded {self.project.path.name} | {len(self.project.rows):,} particles")
 
     def open_folder(self, path=None):
         path = path or filedialog.askdirectory(parent=self.root,title="Select tomogram folder")
@@ -379,16 +457,25 @@ class App:
         self.summary()
 
     def summary(self):
+        count = len(getattr(self,"files",[]))
+        self.dataset_count.set(f"{count:,} volume" + ("" if count==1 else "s"))
+        p = self.project
+        self.save_btn.state(["!disabled"] if p else ["disabled"])
+        self.undo_btn.state(["!disabled"] if p and p.undo_stack else ["disabled"])
+        self.redo_btn.state(["!disabled"] if p and p.redo_stack else ["disabled"])
+        self.save_state.set(("UNSAVED" if p.dirty else "STAR LOADED") if p else "NO PROJECT")
         if not self.project:
-            self.info.set(f"No STAR loaded  •  {len(self.files):,} volumes" if hasattr(self,"files") else "No STAR loaded")
+            self.info.set(f"No STAR loaded  |  {len(self.files):,} volumes" if hasattr(self,"files") else "No STAR loaded")
             return
         p = self.project
         missing = sum(not bool(path) for name,path in self.entries.values() if name)
-        self.info.set(f"{p.path.name}\n{len(p.rows):,} picks  •  {len(p.add_ids):,} added  •  "
+        self.info.set(f"{p.path.name}\n{len(p.rows):,} picks  |  {len(p.add_ids):,} added  |  "
                       f"{p.initial_n + len(p.add_ids)-len(p.rows):,} removed"
                       + (f"\n{missing} STAR name(s) without a matched volume" if missing else "")
                       + ("\nUnsaved changes" if p.dirty else ""))
-        self.root.title("Particle Curator" + ("  •  Unsaved edits" if p.dirty else ""))
+        self.root.title("Particle Curator" + ("  |  Unsaved edits" if p.dirty else ""))
+        if not p.dirty and self.last_output:
+            self.save_state.set("SAVED")
 
     def select_entry(self,event=None):
         selected = self.tree.selection()
@@ -409,7 +496,9 @@ class App:
         self.active = key
         self.selected = None
         self.volume = None
-        self.gray_cache = self.point_cache = None
+        self.gray_cache.clear()
+        self.gray_cache_bytes = 0
+        self.point_cache = self.viewport_key = None
         self.transform = None
         self.coord.set("")
         self.sampling_note.set("")
@@ -527,11 +616,17 @@ class App:
             self.species_id = 0
         self.species_box.configure(values=labels)
         self.species_box.current(self.species_menu.index(self.species_id))
+        self.update_species_dot()
+
+    def update_species_dot(self):
+        c = self.species_id
+        self.species_icon.itemconfigure(self.species_dot,fill=SPECIES_COLORS[(c-1)%len(SPECIES_COLORS)] if c else TEAL)
 
     def select_species(self,event=None):
         index = self.species_box.current()
         if index >= 0:
             self.species_id = self.species_menu[index]
+            self.update_species_dot()
             self.filter_species()
 
     def filter_species(self):
@@ -630,15 +725,23 @@ class App:
     def draw(self):
         self.pending = None
         canvas = self.canvas
-        canvas.delete("all")
+        canvas.delete("overlay")
         self.visible = []
         w,h = canvas.winfo_width(),canvas.winfo_height()
         if w < 5 or h < 5:
             return
         if self.volume is None:
             self.slice_text.set("")
-            msg = "Open a STAR and select a tomogram folder." if not self.active else "No readable volume selected."
-            canvas.create_text(w/2,h/2,text=msg,fill=DIM,font=(self.family,13))
+            self.viewport_key = self.photo = None
+            canvas.itemconfigure(self.base_image,image="")
+            msg = "No tomogram loaded" if not self.active else "No readable volume"
+            tip = "Open a STAR and choose a tomogram folder to start." if not self.active else "Choose another volume or check the match in the sidebar."
+            x,y = w/2,h/2
+            canvas.create_oval(x-16,y-56,x+16,y-24,outline=TEAL,width=1,tags="overlay")
+            canvas.create_line(x-22,y-40,x+22,y-40,fill=TEAL,tags="overlay")
+            canvas.create_line(x,y-62,x,y-18,fill=TEAL,tags="overlay")
+            canvas.create_text(x,y+5,text=msg,fill=TEXT,font=(self.family,15,"bold"),tags="overlay")
+            canvas.create_text(x,y+34,text=tip,fill=DIM,font=(self.family,10),tags="overlay")
             return
         ax,bx,cx = PLANES[self.plane.get()]
         vol = self.volume
@@ -650,7 +753,15 @@ class App:
         oy = (h-dims[bx]*sw)/2 + self.pan[1]
         self.scale,self.offset = sw,(ox,oy)
         params = (cx,k,self.invert.get(),self.window.get())
-        if self.gray_cache is None or params != self.gray_cache[0]:
+        viewport_key = (params,w,h,sw,ox,oy)
+        if viewport_key != self.viewport_key:
+            self.draw_image(vol,params,viewport_key)
+        self.draw_picks(ax,bx,cx,k,dims,w,h,ox,oy,sw)
+
+    def draw_image(self,vol,params,viewport_key):
+        im = self.gray_cache.get(params)
+        if im is None:
+            cx,k,invert,contrast = params
             src = vol.plane(cx,k)
             step = max(1,int(math.sqrt(src.size/18000)))
             sample = src[::step,::step]
@@ -659,23 +770,36 @@ class App:
             sig = float(np.median(np.abs(finite-med))*1.4826) if finite.size else 1.
             if sig < 1e-10:
                 sig = float(finite.std()) if finite.size else 1.
-            half = max(sig*params[-1],1e-8)
+            half = max(sig*contrast,1e-8)
             gray = np.array(src,dtype=np.float32)
             gray -= (med-half)
             gray *= 255/(2*half)
             np.clip(gray,0,255,out=gray)
             np.nan_to_num(gray,copy=False,nan=0)
             pix = gray.astype(np.uint8)
-            if params[2]: pix = 255-pix
+            if invert: pix = 255-pix
             im = Image.fromarray(pix)
-            self.gray_cache = params,im
-        im = self.gray_cache[1]
-        # Render only the visible viewport even at deep zoom.
+            weight = im.width * im.height
+            while self.gray_cache and (len(self.gray_cache) >= 5 or self.gray_cache_bytes+weight > CACHE_BYTES):
+                _,evicted = self.gray_cache.popitem(last=False)
+                self.gray_cache_bytes -= evicted.width * evicted.height
+            if weight <= CACHE_BYTES:
+                self.gray_cache[params] = im
+                self.gray_cache_bytes += weight
+        else:
+            self.gray_cache.move_to_end(params)
+        # Reuse the background for overlay-only operations (assignment, filter,
+        # selection); zoom still renders only the visible viewport.
+        _,w,h,sw,ox,oy = viewport_key
         viewport = im.transform((w,h),Image.Transform.AFFINE,
                    (1/sw,0,-ox/sw,0,1/sw,-oy/sw),
-                   resample=Image.Resampling.BILINEAR,fillcolor=10)
-        self.photo = ImageTk.PhotoImage(viewport)
-        canvas.create_image(0,0,image=self.photo,anchor="nw")
+                   resample=Image.Resampling.BILINEAR,fillcolor=11)
+        self.photo = ImageTk.PhotoImage(viewport,master=self.canvas)
+        self.canvas.itemconfigure(self.base_image,image=self.photo)
+        self.viewport_key = viewport_key
+
+    def draw_picks(self,ax,bx,cx,k,dims,w,h,ox,oy,sw):
+        canvas = self.canvas
         ids,xyz = self.get_points()
         try:
             depth = max(0,int(self.depth.get()))+0.50001
@@ -683,22 +807,30 @@ class App:
             depth = 1.50001
         if self.show_marks.get() and xyz.size:
             sel = (np.abs(xyz[:,cx]-k) <= depth) & np.all((xyz>=-.5)&(xyz<dims-.5),axis=1)
-            for i,point in zip(ids[sel],xyz[sel]):
-                px,py = ox+(point[ax]+.5)*sw,oy+(point[bx]+.5)*sw
-                if not (-14<px<w+14 and -14<py<h+14):
+            indices = np.flatnonzero(sel)
+            px = ox+(xyz[indices,ax]+.5)*sw
+            py = oy+(xyz[indices,bx]+.5)*sw
+            onscreen = (px>-14)&(px<w+14)&(py>-14)&(py<h+14)
+            selected_species = self.species_id if self.only_species.get() else None
+            for i,x,y,dz in zip(ids[indices[onscreen]],px[onscreen],py[onscreen],
+                                  np.abs(xyz[indices[onscreen],cx]-k)):
+                i = int(i)
+                c = self.project.classes[i]
+                if selected_species is not None and c != selected_species:
                     continue
-                c = self.project.classes[int(i)]
-                if self.only_species.get() and c != self.species_id:
-                    continue
-                self.visible.append((int(i),px,py,abs(point[cx]-k)))
+                self.visible.append((i,x,y,dz))
                 active = i == self.selected
                 added = i in self.project.add_ids
                 r = 9 if active else 6
                 color = GOLD if active else SPECIES_COLORS[(c-1)%len(SPECIES_COLORS)] if c else PINK if added else TEAL
-                canvas.create_oval(px-r,py-r,px+r,py+r,outline=color,width=2 if active else 1,
-                                   dash=(2,2) if abs(point[cx]-k)>.5 else ())
-        canvas.create_text(12,10,anchor="nw",fill="white",
-              text=f"{self.plane.get()}   •   {len(self.visible):,} visible   •   {self.zoom:.2g}× fit")
+                canvas.create_oval(x-r,y-r,x+r,y+r,outline=color,width=2 if active else 1,
+                                   dash=(2,2) if dz>.5 else (),tags="overlay")
+        # A low-profile viewer readout stays legible over either image contrast.
+        label = f"{self.plane.get()}   /   {len(self.visible):,} visible   /   {self.zoom:.2g}× fit"
+        hud = canvas.create_text(16,12,anchor="nw",fill=TEXT,text=label,font=(self.family,9,"bold"),tags="overlay")
+        x1,y1,x2,y2 = canvas.bbox(hud)
+        plate = canvas.create_rectangle(x1-7,y1-4,x2+7,y2+4,fill="#131d29",outline="#26374b",tags="overlay")
+        canvas.tag_lower(plate,hud)
 
     def picked_xyz(self,event):
         if self.volume is None or self.scale <= 0:
@@ -871,7 +1003,7 @@ class App:
             messagebox.showerror("Could not save STAR",str(e),parent=self.root)
             return False
         self.last_output = path
-        self.status.set(f"Saved {Path(path).name} • {len(self.project.rows):,} particles across all tomograms")
+        self.status.set(f"Saved {Path(path).name} | {len(self.project.rows):,} particles across all tomograms")
         self.summary()
         return True
 

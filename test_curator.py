@@ -230,6 +230,16 @@ class GuiTests(unittest.TestCase):
                 self.assertEqual(app.active,("star","tomo_A"))
                 self.assertEqual(len(app.project.groups["tomo_A"]),4)
                 self.assertTrue(app.visible)
+                photo = app.photo
+                app.show_marks.set(False)
+                app.schedule()
+                settle()
+                self.assertIs(app.photo,photo)
+                self.assertFalse(app.visible)
+                app.show_marks.set(True)
+                app.schedule()
+                settle()
+                self.assertTrue(app.visible)
                 self.assertEqual(app.sampling.volume_source,"MRC header")
                 from unittest.mock import patch
                 with patch("particle_curator.simpledialog.askstring",return_value="Ribosome"):

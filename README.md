@@ -1,4 +1,4 @@
-# Particle Curator 1.1
+# Particle Curator 1.2
 
 A local desktop viewer for manually editing 3D particle picks across a folder of
 cryo-ET tomograms. Open one STAR, switch between volumes, and save one curated
@@ -46,7 +46,7 @@ The two tomograms should show 5 and 3 picks after you reopen the exported STAR.
    of a new pick. Dashed markers are on adjacent slices. Use Depth 0 for precise
    removal when picks overlap across slices. Undo/redo work across all volumes.
 4. **Save STAR** saves all edits across all tomograms, not just the current view.
-   It first asks for an output name. **Save as** saves a separate copy. Opening
+   It first asks for an output name. **Export → Save combined STAR as** saves a separate copy. Opening
    a different input STAR or closing the app prompts if edits are unsaved.
 
 | Control | Shortcut |
@@ -72,11 +72,15 @@ The two tomograms should show 5 and 3 picks after you reopen the exported STAR.
   particles, they get a separate positive class ID for RELION compatibility.
   A comment records the names and unassigned ID so the app restores them
   on reopen. Other tools generally show just the class numbers.
-- **Export by species…** writes one STAR per nonempty species, plus an
+- **Export → Export one STAR per species…** writes one STAR per nonempty species, plus an
   unassigned file if needed. Each holds only that species across all tomograms,
   with the original optics and other non-particle tables preserved. Use a new
   output folder to avoid filename collisions. Export does not replace the
   combined save or clear its unsaved-edits indicator.
+
+The v1.2 interface uses the same Tk, NumPy and Pillow stack. Slice planes
+stay memory-mapped; the viewer caches at most five normalized slices, up to
+32 MiB total, and reuses the rendered image for particle-only changes.
 
 ## Check alignment before the first edit
 
