@@ -20,7 +20,7 @@ REFERENCES = {"rlnImageName", "rlnCtfImage", "rlnReconstructImageName",
 SPECIES_COMMENT = re.compile(r"^# ParticleCurator species-map v1 ([^\r\n]*)\r?\n?", re.MULTILINE)
 CLASS = "rlnClassNumber"
 
-ZERO_FIELDS = {p+a+s for p in ("rlnOrigin",) for a in "XYZ" for s in ("", "Angst")}
+ZERO_FIELDS = {p+a+s for p in ("rlnOrigin",) for a in "XYZ" for s in ("", "Angst", "Angstrom")}
 ZERO_FIELDS |= {"rlnAngle"+a+s for a in ("Rot", "Tilt", "Psi") for s in ("", "Prior")}
 ZERO_FIELDS |= {"rlnTomoSubtomogram" + a for a in ("Rot", "Tilt", "Psi")}
 TOKEN = re.compile(

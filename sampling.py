@@ -20,7 +20,12 @@ ORIGINAL_MICROGRAPH = "rlnMicrographOriginalPixelSize"
 # from the official tilt-series and extracted-image labels.
 VOLUME_LABELS = ("rlnTomoTomogramPixelSize", "rlnTomogramPixelSize")
 COORDINATE_LABELS = ("rlnCoordinatePixelSize", TILT, MICROGRAPH, ORIGINAL_MICROGRAPH)
-FIELDS = frozenset((*VOLUME_LABELS, *COORDINATE_LABELS, BIN))
+ORIGIN_IMAGE = "rlnImagePixelSize"
+ORIGIN_BINNING = "rlnTomoSubtomogramBinning"
+DETECTOR = "rlnDetectorPixelSize"
+MAGNIFICATION = "rlnMagnification"
+FIELDS = frozenset((*VOLUME_LABELS, *COORDINATE_LABELS, BIN,
+                    ORIGIN_IMAGE, ORIGIN_BINNING, DETECTOR, MAGNIFICATION))
 OPTICS = "rlnOpticsGroup"
 SCOPES = frozenset((*NAME_COLUMNS, OPTICS))
 
@@ -174,6 +179,19 @@ class StarSampling:
             x = self._unique(vals)
             return x, f"STAR {label}", x is None
         return None, "", False
+
+    def origin_metadata(self, label, name, optics_group):
+        """Resolve legacy origin calibration, preserving per-optics-group scale."""
+        group = _group(optics_group)
+        if group is not None:
+            group_values = self.by_group.get(group,{}).get(label)
+            if group_values:
+                return self._unique(group_values)
+            # Do not infer this group's value from a different group in the same tomo.
+            if len(self.tomo_groups.get(name,set()) - {group}):
+                return self._unique(self.global_values.get(label))
+        groups = {group} if group is not None else self.tomo_groups.get(name) or self.optics_groups
+        return self._get(label,name,groups)[0]
 
     def resolve(self, name, header_xyz, optics_groups=(), *, volume_override=None, coordinate_override=None):
         """Resolve MRC voxel size in Å and STAR coordinate-grid Å/pixel."""

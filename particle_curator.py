@@ -10,6 +10,7 @@ import numpy as np
 from PIL import Image, ImageTk
 from model import StarProject, Transform, Volume, VOLUME_EXTENSIONS, match_volumes, stem
 from sampling import StarSampling
+from origins import OriginShifts, valid_voxel
 
 BG = "#10151e"
 PANEL = "#171f2b"
@@ -38,8 +39,9 @@ def format_xyz(values, empty="unavailable"):
 
 
 class SamplingDialog(simpledialog.Dialog):
-    def __init__(self,parent,settings,result,centered):
+    def __init__(self,parent,settings,result,centered,legacy_origins=False):
         self.settings,self.sampling,self.centered = settings,result,centered
+        self.legacy_origins = legacy_origins
         super().__init__(parent,title="Pixel size and coordinates")
 
     def body(self,master):
@@ -52,6 +54,9 @@ class SamplingDialog(simpledialog.Dialog):
             ratio = d.get("factor_override")
             rows.append(("STAR pixels per volume voxel (optional)",s.factor if ratio is None else ratio,
                          "Computed from pixel sizes" if ratio is None else "Manual override","factor_override"))
+        if self.legacy_origins:
+            rows.append(("Legacy origin pixel size (Å)",d.get("legacy_origin_override"),
+                         "Particle image sampling in STAR when available","legacy_origin_override"))
         entries = {}
         for i,(label,val,source,key) in enumerate(rows):
             ttk.Label(master,text=label).grid(row=3*i,column=0,sticky="w",pady=(4,0))
@@ -119,7 +124,9 @@ class App:
         root.minsize(980, 670)
         root.configure(bg=BG)
         self.project = self.folder = self.active = self.volume = self.transform = None
-        self.star_sampling = self.sampling = None
+        self.star_sampling = self.sampling = self.origin_model = None
+        self.apply_origins = tk.BooleanVar(value=True)
+        self.origin_warning = tk.StringVar(value="")
         self.species_id = 0
         self.species_choice = tk.StringVar(value="Unassigned")
         self.only_species = tk.BooleanVar(value=False)
@@ -290,6 +297,8 @@ class App:
         self.sampling_label = ttk.Label(view,textvariable=self.sampling_note,style="Dim.TLabel")
         self.sampling_label.pack(anchor="w",fill="x",pady=(1,6))
         self.sampling_label.bind("<Configure>",lambda e:self.sampling_label.configure(wraplength=max(e.width,320)))
+        self.origin_label = ttk.Label(view,textvariable=self.origin_warning,foreground=GOLD)
+        self.origin_label.bind("<Configure>",lambda e:self.origin_label.configure(wraplength=max(e.width,320)))
         tools = ttk.Frame(view,style="Card.TFrame",padding=(7,5))
         tools.pack(fill="x",pady=(0,1))
         for mode,txt in (("Inspect","Inspect  I"),("Add","Add  A"),("Remove","Remove  D"),("Assign","Assign  C")):
@@ -315,6 +324,10 @@ class App:
         ttk.Button(species_bar,text="Rename...",style="Small.TButton",command=lambda:self.new_species(True)).pack(side="left",padx=2)
         ttk.Checkbutton(species_bar,text="Show only active",variable=self.only_species,
                         command=self.filter_species).pack(side="left",padx=(8,0))
+        self.origin_toggle = ttk.Checkbutton(species_bar,text="Apply shifts",variable=self.apply_origins,
+                                             command=self.toggle_origins)
+        self.origin_toggle.pack(side="right",padx=(4,0))
+        self.origin_toggle.state(["disabled"])
         self.canvas = tk.Canvas(view,bg=PLOT,highlightthickness=0,cursor="crosshair",takefocus=True)
         self.canvas.pack(fill="both",expand=True)
         self.base_image = self.canvas.create_image(0,0,anchor="nw")
@@ -383,6 +396,9 @@ class App:
             messagebox.showerror("Could not open STAR",str(e),parent=self.root)
             return
         self.project,self.star_sampling = project,sampling
+        self.origin_model = OriginShifts(project,sampling)
+        self.apply_origins.set(True)
+        self.origin_toggle.state(["!disabled"] if self.origin_model.has_origins else ["disabled"])
         self.species_id = 0
         self.only_species.set(False)
         self.refresh_species()
@@ -502,6 +518,7 @@ class App:
         self.transform = None
         self.coord.set("")
         self.sampling_note.set("")
+        self.show_origin_warning("")
         self.sampling = None
         if key is None:
             self.head.set("Load a particle STAR and a tomogram folder")
@@ -601,12 +618,29 @@ class App:
         if not (self.volume and self.project and self.sampling):
             return
         d = self.views[self.volume.path]
-        dialog = SamplingDialog(self.root,d,self.sampling,self.project.centered)
+        dialog = SamplingDialog(self.root,d,self.sampling,self.project.centered,
+                                self.origin_model.has_legacy)
         if dialog.result is None:
             return
         d.update(dialog.result)
         self.set_transform()
         self.schedule()
+
+    def toggle_origins(self):
+        self.point_cache = None
+        self.selected = None
+        self.visible = []
+        self.show_origin_warning("")
+        self.schedule()
+
+    def show_origin_warning(self, warning):
+        if self.origin_warning.get() == warning:
+            return
+        self.origin_warning.set(warning)
+        if warning:
+            self.origin_label.pack(after=self.sampling_label,fill="x",pady=(0,4))
+        else:
+            self.origin_label.pack_forget()
 
     def refresh_species(self):
         species = self.project.species if self.project else {}
@@ -719,6 +753,21 @@ class App:
                 ids = np.array(sorted(self.project.groups[name]),dtype=int)
                 if len(ids):
                     xyz = self.transform.display(np.array([self.project.xyz[i] for i in ids]))
+                    if self.apply_origins.get() and self.origin_model.has_origins:
+                        voxel = valid_voxel(self.transform.voxel,self.sampling.coordinate,
+                                            self.transform.factor,self.project.centered)
+                        xyz,legacy,missing_volume = self.origin_model.corrected(
+                            ids,xyz,name,voxel,legacy_override=self.views[self.volume.path].get("legacy_origin_override"))
+                        if legacy:
+                            note = f"{legacy:,} picks use raw positions: set Legacy origin pixel size under Pixel size."
+                        else:
+                            note = ""
+                        if missing_volume:
+                            note += (" " if note else "") + (
+                                f"{missing_volume:,} picks use raw positions: volume voxel size unknown.")
+                        self.show_origin_warning(note)
+                else:
+                    self.show_origin_warning("")
         self.point_cache = (ids,xyz)
         return self.point_cache
 
@@ -896,7 +945,8 @@ class App:
             self.cross = xyz
             self.selected = self.nearest(event)
             if self.selected is not None and self.project:
-                pt = self.transform.display(self.project.xyz[self.selected])
+                ids, centres = self.get_points()
+                pt = centres[np.searchsorted(ids,self.selected)]
                 self.cross = np.clip(pt,0,self.volume.dims-1)
                 self.cross[PLANES[self.plane.get()][2]] = int(self.slice_var.get())
                 label = self.project.species_label(self.project.classes[self.selected])

@@ -1,4 +1,4 @@
-# Particle Curator 1.2
+# Particle Curator 1.3
 
 A local desktop viewer for manually editing 3D particle picks across a folder of
 cryo-ET tomograms. Open one STAR, switch between volumes, and save one curated
@@ -108,11 +108,30 @@ stay memory-mapped; the viewer caches at most five normalized slices, up to
   default to index base 0; set base 1 if your exporter uses it. Leave an
   override blank to restore auto-detection. Overrides apply per volume for
   the current session; they do not rewrite STAR calibration metadata.
-- The viewer uses the stored pick coordinates, not refinement
-  `rlnOrigin*Angst` shifts, and does not infer cropping, flips or shifts between
-  datasets. Check that existing markers land on known particles before adding
-  or deleting. Slice numbers and displayed XYZ are zero-based. The top of the
-  view is the lowest row index of the displayed plane.
+- The viewer does not infer cropping, flips or shifts between datasets.
+  Check the overlay against the reconstruction before editing. Slice numbers
+  and displayed XYZ are zero-based; the top is the lowest row index.
+
+### Refinement origins
+
+**Apply shifts** is on by default for a STAR with origin columns. Turn it
+off to see the raw picks. View selection, slice visibility, and removal all
+use whichever position is shown. The viewer subtracts the origin shift,
+rotated into the tomogram frame with `rlnTomoSubtomogramRot/Tilt/Psi` when these
+angles are present, as in [RELION's tomography implementation](https://github.com/3dem/relion/blob/master/src/jaz/tomography/particle_set.cpp#L333-L372).
+
+- Angstrom origins (`rlnOriginX/Y/ZAngst`) take precedence over legacy pixel
+  origins. The viewer divides the physical shift by the displayed volume's
+  voxel size.
+- For legacy `rlnOriginX/Y/Z`, the viewer first converts the offset from its
+  particle image grid using `rlnImagePixelSize` (including per-optics-group
+  sampling), or available legacy calibration. If the scale is unknown, the
+  affected picks stay at their raw positions and the viewer shows a warning.
+  Set **Legacy origin pixel size** in **Pixel size** to supply or override it.
+- This is a viewing option, not a recentering export. Saving retains the
+  original coordinates and shifts for surviving picks; newly added picks have
+  zero shifts.
+
 
 The input must have a single 3D particle loop with `rlnTomoName` or
 `rlnMicrographName` and one of the XYZ triplets above. If both triplets exist
