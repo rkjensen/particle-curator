@@ -113,7 +113,9 @@ class WorkflowTests(unittest.TestCase):
                     np.testing.assert_allclose(result.factor,[voxel/4]*3)
                 self.assertEqual(default_manual_pixel_size(SimpleNamespace(voxel=[8,8,9])),None)
                 self.assertEqual(default_manual_pixel_size(SimpleNamespace(voxel=[np.nan]*3)),None)
-                self.assertTrue(app.open_star(output))
+                with patch.object(app,"confirm_discard",return_value=True):
+                    app.open_star(output)
+                self.assertEqual(app.project.path,output)
                 app.activate(("star","A"))
                 np.testing.assert_allclose(app.transform.factor,[2]*3)
                 np.testing.assert_allclose(app.transform.display(p.xyz[0]),[3,5,7])
