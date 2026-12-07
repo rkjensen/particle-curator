@@ -8,6 +8,36 @@ from demo import generate, write_mrc
 from model import StarProject, Transform, Volume, match_volumes
 
 
+class VolumeSlabTests(unittest.TestCase):
+    def test_mean_slab_all_axes_edges_and_nonfinite(self):
+        z,y,x=np.indices((7,8,9),dtype=np.float32)
+        data=z*z+2*y*y+3*x*x+z*y*x
+        data[2,3,4]=np.nan
+        data[3,3,4]=np.inf
+        data[:,0,0]=np.nan
+        with tempfile.TemporaryDirectory() as td:
+            p=Path(td)/"slab.mrc"
+            write_mrc(p,data)
+            v=Volume(p)
+            for axis in (0,1,2):
+                normal=2-axis
+                for k,r in ((3,0),(3,1),(3,2),(0,2),(int(v.dims[axis])-1,2),(3,100)):
+                    lo,hi=max(0,k-r),min(int(v.dims[axis]),k+r+1)
+                    key=[slice(None)]*3
+                    key[normal]=slice(lo,hi)
+                    block=data[tuple(key)]
+                    if r==0:
+                        expected=np.take(data,k,axis=normal)
+                    else:
+                        good=np.isfinite(block)
+                        n=good.sum(axis=normal)
+                        expected=np.divide(np.sum(block,where=good,axis=normal),n,
+                                           out=np.full(n.shape,np.nan),where=n>0)
+                    np.testing.assert_allclose(v.mean_slab(axis,k,r),expected,rtol=1e-6,equal_nan=True)
+            with self.assertRaises(ValueError):v.mean_slab(2,3,-1)
+            with self.assertRaises(ValueError):v.mean_slab(2,3,101)
+
+
 class RingGeometryTests(unittest.TestCase):
     def test_physical_ring_geometry(self):
         from particle_curator import particle_ring_radii,valid_ring_diameter

@@ -93,11 +93,19 @@ are unchanged.
    sampling and zoom determine the rendered ellipse. Fractional centres are
    supported. All visible ring centres remain selectable. Turn Sphere sections
    off to restore the previous fixed-diameter slab markers (dashed away from
-   the central slice). **Slab ±** controls that legacy display and centre-based
+   the central slice). **Pick depth ±** controls that legacy display and centre-based
    slab lasso edits when that optional scope is selected. The default lasso
    follows the visible sphere intersections. It does not change the
    Z coordinate of a new pick. The sphere setting is saved in curation sessions.
    Unknown sampling falls back to the slab preview. Undo/redo work across all volumes.
+   **Slab average ±** is a separate image control: 0 displays a single slice,
+   1 averages three slices, 2 averages five, etc. The arithmetic mean is
+   taken on raw densities along the current plane normal (Z for XY, Y for XZ,
+   X for YZ), before contrast normalization. At volume edges only available
+   slices are included; nonfinite voxels are ignored. The readout shows the
+   actual slice count and range. This does not change ring geometry, picking
+   depth, lasso scope or STAR coordinates. Saved sessions restore the image
+   averaging independently of pick depth; older sessions default to one slice.
 4. **Save STAR** saves all edits across all tomograms, not just the current view.
    It first asks for an output name. **Export → Save combined STAR as** saves a separate copy. Opening
    a different input STAR or closing the app prompts if edits are unsaved.
@@ -165,7 +173,7 @@ immediately. The default **Visible particles** selects any rendered particle
 whose projected centre is inside the lasso,
 including spherical cross-sections on neighbouring slices. Hidden or
 out-of-slice particles are not selected. Optional scopes **Current slice
-centres**, **Centre slab** (Slab ± setting), and **Whole tomogram** retain
+centres**, **Centre slab** (Pick depth ± setting), and **Whole tomogram** retain
 centre-based selection; whole-tomogram mode projects all depths, even
 particles not visible in the overlay.
 

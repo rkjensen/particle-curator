@@ -91,7 +91,7 @@ class ParticleGallery:
         row.pack(fill="x")
         for label,var,values,width in (("Scope",self.scope,("Current tomogram","All tomograms"),20),
                                       ("Plane",self.plane,tuple(PLANES),5),
-                                      ("Slab",self.thickness,("1","3","5"),4)):
+                                      ("Average slices",self.thickness,("1","3","5"),4)):
             ttk.Label(row,text=label).pack(side="left",padx=(0,4))
             box=ttk.Combobox(row,textvariable=var,values=values,state="readonly",width=width)
             box.pack(side="left",padx=(0,8))
