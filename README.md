@@ -72,8 +72,17 @@ are unchanged.
    volume with no existing picks. For a new name, enter the exact identifier
    expected by your tomogram set. Unmatched STAR rows stay in the export.
 3. Scroll to the particle's slice, then choose **Add** or **Remove** and click.
-   Named species have distinct colours. Unassigned input picks are teal,
-   unassigned new picks are pink, and the selection is highlighted.
+   Named species have distinct high-contrast colours. Unassigned input picks
+   are bright cyan, new unassigned picks are magenta, and selected picks are
+   yellow. A dark halo keeps the two-pixel rings legible on bright or dark
+   tomograms. Selection does not enlarge the ring.
+   **Ring diameter (Å)** is an editable physical diameter (default 200 Å),
+   applied to all displayed picks. Rings follow zoom, voxel calibration and
+   the current plane (elliptical in anisotropic voxel grids). The diameter is
+   saved in curation sessions, not in the particle STAR. If sampling is unknown,
+   a 12-screen-pixel preview is shown until voxel size is calibrated. Changing
+   diameter is display-only; particle coordinates, depth and center-click
+   selection behavior are unchanged.
    **Depth ±** controls the visibility of nearby slices, not the Z coordinate
    of a new pick. Dashed markers are on adjacent slices. Use Depth 0 for precise
    removal when picks overlap across slices. Undo/redo work across all volumes.

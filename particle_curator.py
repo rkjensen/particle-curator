@@ -28,7 +28,16 @@ TEAL = "#63dfc9"
 PINK = "#fca5c3"
 GOLD = "#ffcf73"
 CACHE_BYTES = 32 * 1024 * 1024
-SPECIES_COLORS = ("#81caff","#ffd36c","#f690ef","#a5ec79","#ffa176","#b5a8ff","#77e5d7","#ff87a3")
+# Saturated overlay colors, independent of the application's UI theme.
+SPECIES_COLORS = ("#ff9100","#66ff33","#b38cff","#408cff","#ff4b45","#00ffc0","#ffffff")
+PICK_EXISTING = "#00e5ff"
+PICK_ADDED = "#ff46c7"
+PICK_SELECTED = "#ffea00"
+PICK_HALO = "#101010"
+PICK_LINE_WIDTH = 2
+PICK_HALO_WIDTH = 4
+DEFAULT_RING_DIAMETER_A = 200.0
+MAX_RING_DIAMETER_A = 100000.0
 PLANES = {"XY": (0,1,2), "XZ": (0,2,1), "YZ": (1,2,0)}
 
 
@@ -41,6 +50,28 @@ def format_xyz(values, empty="unavailable"):
     if np.allclose(values,values[0]):
         return f"{values[0]:.7g}"
     return ", ".join(f"{v:.7g}" for v in values)
+
+
+def valid_ring_diameter(value):
+    """Return a finite physical diameter or reject the edit."""
+    try:
+        diameter = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return diameter if math.isfinite(diameter) and 0 < diameter <= MAX_RING_DIAMETER_A else None
+
+
+def particle_ring_radii(diameter_A, voxel, ax, bx, scale):
+    """Screen-space radii of a physical circle in the displayed plane.
+
+    Anisotropic sampling correctly produces an ellipse on the voxel grid.
+    Unknown sampling falls back to the old 12-screen-pixel marker.
+    """
+    if voxel is not None:
+        v = np.asarray(voxel,dtype=float)
+        if v.shape == (3,) and np.all(np.isfinite(v[[ax,bx]])) and np.all(v[[ax,bx]] > 0):
+            return diameter_A * scale / (2 * v[[ax,bx]]), True
+    return np.array([6.,6.]), False
 
 
 def default_manual_pixel_size(volume):
@@ -265,6 +296,9 @@ class App:
         self.plane = tk.StringVar(value="XY")
         self.slice_var = tk.DoubleVar(value=0)
         self.depth = tk.StringVar(value="1")
+        self.ring_diameter_A = DEFAULT_RING_DIAMETER_A
+        self.ring_diameter_text = tk.StringVar(value=f"{DEFAULT_RING_DIAMETER_A:g}")
+        self.ring_note = tk.StringVar(value="")
         self.window = tk.DoubleVar(value=2.8)
         self.query = tk.StringVar()
         self.head = tk.StringVar(value="Load a particle STAR and a tomogram folder")
@@ -280,6 +314,7 @@ class App:
         self.init_style()
         self.build()
         self.mode.trace_add("write",lambda *a:self.schedule())
+        self.ring_diameter_text.trace_add("write",self.ring_diameter_changed)
         for state_var in (self.mode,self.window,self.invert,self.depth,self.show_marks):
             state_var.trace_add("write",lambda *a:self.session_change())
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -440,7 +475,7 @@ class App:
         species_bar.pack(fill="x",pady=(0,6))
         self.species_icon = tk.Canvas(species_bar,width=18,height=20,bg=PANEL,highlightthickness=0)
         self.species_icon.pack(side="left",padx=(0,3))
-        self.species_dot = self.species_icon.create_oval(5,6,13,14,outline="",fill=TEAL)
+        self.species_dot = self.species_icon.create_oval(5,6,13,14,outline="",fill=PICK_EXISTING)
         ttk.Label(species_bar,text="Active species",style="Card.TLabel").pack(side="left")
         self.species_box = ttk.Combobox(species_bar,textvariable=self.species_choice,
                                        values=("Unassigned",),width=16,state="readonly")
@@ -499,17 +534,26 @@ class App:
         self.slice_label.pack(side="right")
         settings = ttk.Frame(view,style="Card.TFrame",padding=(8,5))
         settings.pack(fill="x",side="bottom",before=nav)
-        ttk.Checkbutton(settings,text="Particles",variable=self.show_marks,command=self.schedule).pack(side="left")
-        ttk.Label(settings,text="Depth ±",style="CardDim.TLabel").pack(side="left",padx=(10,2))
-        depth = ttk.Spinbox(settings,from_=0,to=100,width=3,textvariable=self.depth,command=self.schedule)
+        ring_controls = ttk.Frame(settings,style="Card.TFrame")
+        ring_controls.pack(fill="x",pady=(0,4))
+        ttk.Label(ring_controls,text="Ring diameter (Å)",style="CardDim.TLabel").pack(side="left",padx=(0,5))
+        self.ring_entry = ttk.Spinbox(ring_controls,from_=1,to=MAX_RING_DIAMETER_A,increment=10,
+                                     width=8,textvariable=self.ring_diameter_text)
+        self.ring_entry.pack(side="left")
+        ttk.Label(ring_controls,textvariable=self.ring_note,style="CardDim.TLabel").pack(side="left",padx=(8,0))
+        settings_row = ttk.Frame(settings,style="Card.TFrame")
+        settings_row.pack(fill="x")
+        ttk.Checkbutton(settings_row,text="Particles",variable=self.show_marks,command=self.schedule).pack(side="left")
+        ttk.Label(settings_row,text="Depth ±",style="CardDim.TLabel").pack(side="left",padx=(10,2))
+        depth = ttk.Spinbox(settings_row,from_=0,to=100,width=3,textvariable=self.depth,command=self.schedule)
         depth.pack(side="left")
         self.depth.trace_add("write",lambda *a:self.schedule())
-        ttk.Label(settings,text="voxels",style="CardDim.TLabel").pack(side="left",padx=(3,10))
-        ttk.Label(settings,text="Contrast",style="CardDim.TLabel").pack(side="left")
-        ttk.Scale(settings,from_=.55,to=6,variable=self.window,length=95,
+        ttk.Label(settings_row,text="voxels",style="CardDim.TLabel").pack(side="left",padx=(3,10))
+        ttk.Label(settings_row,text="Contrast",style="CardDim.TLabel").pack(side="left")
+        ttk.Scale(settings_row,from_=.55,to=6,variable=self.window,length=95,
                   command=lambda v:self.schedule()).pack(side="left",padx=6)
-        ttk.Checkbutton(settings,text="Invert",variable=self.invert,command=self.schedule).pack(side="left")
-        ttk.Label(settings,textvariable=self.cursor,style="CardDim.TLabel").pack(side="right")
+        ttk.Checkbutton(settings_row,text="Invert",variable=self.invert,command=self.schedule).pack(side="left")
+        ttk.Label(settings_row,textvariable=self.cursor,style="CardDim.TLabel").pack(side="right")
         foot = ttk.Frame(self.root,padding=(16,0,16,10))
         foot.pack(fill="x",side="bottom",before=body)
         ttk.Label(foot,text="Scroll: slice  /  Ctrl+scroll: zoom  /  Shift+drag: pan",
@@ -915,7 +959,7 @@ class App:
 
     def update_species_dot(self):
         c = self.species_id
-        self.species_icon.itemconfigure(self.species_dot,fill=SPECIES_COLORS[(c-1)%len(SPECIES_COLORS)] if c else TEAL)
+        self.species_icon.itemconfigure(self.species_dot,fill=SPECIES_COLORS[(c-1)%len(SPECIES_COLORS)] if c else PICK_EXISTING)
 
     def select_species(self,event=None):
         index = self.species_box.current()
@@ -1048,6 +1092,7 @@ class App:
             return
         if self.volume is None:
             self.slice_text.set("")
+            self.ring_note.set("Load a calibrated tomogram")
             self.viewport_key = self.photo = None
             canvas.itemconfigure(self.base_image,image="")
             msg = "No tomogram loaded" if not self.active else "No readable volume"
@@ -1118,9 +1163,25 @@ class App:
         self.canvas.itemconfigure(self.base_image,image=self.photo)
         self.viewport_key = viewport_key
 
+    def ring_diameter_changed(self,*_):
+        value = valid_ring_diameter(self.ring_diameter_text.get())
+        self.ring_entry.state(["invalid"] if value is None else ["!invalid"])
+        if value is not None and value != self.ring_diameter_A:
+            self.ring_diameter_A = value
+            self.session_change()
+        self.schedule()
+
     def draw_picks(self,ax,bx,cx,k,dims,w,h,ox,oy,sw):
         canvas = self.canvas
         ids,xyz = self.get_points()
+        voxel = self.sampling.volume if self.sampling is not None else self.volume.voxel
+        (rx,ry),calibrated = particle_ring_radii(self.ring_diameter_A,voxel,ax,bx,sw)
+        if valid_ring_diameter(self.ring_diameter_text.get()) is None:
+            self.ring_note.set(f"Invalid value — using {self.ring_diameter_A:g} Å")
+        elif not calibrated:
+            self.ring_note.set("Unknown voxel size — 12 px preview; use Pixel size…")
+        else:
+            self.ring_note.set("Physical size · follows zoom")
         try:
             depth = max(0,int(self.depth.get()))+0.50001
         except ValueError:
@@ -1130,7 +1191,7 @@ class App:
             indices = np.flatnonzero(sel)
             px = ox+(xyz[indices,ax]+.5)*sw
             py = oy+(xyz[indices,bx]+.5)*sw
-            onscreen = (px>-14)&(px<w+14)&(py>-14)&(py<h+14)
+            onscreen = (px>-rx-4)&(px<w+rx+4)&(py>-ry-4)&(py<h+ry+4)
             selected_species = self.species_id if self.only_species.get() else None
             for i,x,y,dz in zip(ids[indices[onscreen]],px[onscreen],py[onscreen],
                                   np.abs(xyz[indices[onscreen],cx]-k)):
@@ -1141,15 +1202,22 @@ class App:
                 self.visible.append((i,x,y,dz))
                 active = i == self.selected or i in self.batch_preview
                 added = i in self.project.add_ids
-                r = 9 if active else 6
-                color = GOLD if active else SPECIES_COLORS[(c-1)%len(SPECIES_COLORS)] if c else PINK if added else TEAL
-                canvas.create_oval(x-r,y-r,x+r,y+r,outline=color,width=2 if active else 1,
-                                   dash=(2,2) if dz>.5 else (),tags="overlay")
+                color = PICK_SELECTED if active else SPECIES_COLORS[(c-1)%len(SPECIES_COLORS)] if c else PICK_ADDED if added else PICK_EXISTING
+                # Both strokes use precisely the same bounding box for every
+                # state. Selection changes color, never diameter.
+                bbox = (x-rx,y-ry,x+rx,y+ry)
+                dash = (4,3) if dz>.5 else ()
+                tags = ("overlay",f"particle:{i}") + (("selected-ring",) if active else ())
+                canvas.create_oval(*bbox,outline=PICK_HALO,width=PICK_HALO_WIDTH,
+                                   dash=dash,tags=tags+("particle-halo",))
+                canvas.create_oval(*bbox,outline=color,width=PICK_LINE_WIDTH,
+                                   dash=dash,tags=tags+("particle-ring",))
                 if self.review_enabled.get() and self.review_queue:
                     mark = self.review_queue.marks.get(i)
                     if mark:
                         dot_color = {"keep":TEAL,"reject":"#ff7688","unsure":GOLD}[mark]
-                        canvas.create_oval(x+r-2,y-r-2,x+r+3,y-r+3,fill=dot_color,outline=PLOT,tags="overlay")
+                        canvas.create_oval(x+rx-2,y-ry-2,x+rx+3,y-ry+3,fill=dot_color,outline=PLOT,tags="overlay")
+        canvas.tag_raise("selected-ring")
         # A low-profile viewer readout stays legible over either image contrast.
         label = f"{self.plane.get()}   /   {len(self.visible):,} visible   /   {self.zoom:.2g}× fit"
         hud = canvas.create_text(16,12,anchor="nw",fill=TEXT,text=label,font=(self.family,9,"bold"),tags="overlay")
@@ -1631,7 +1699,8 @@ class App:
                 "reviewed_tomograms":sorted(self.reviewed_tomos),"linked_views":self.detail_enabled.get(),
                 "linked_thickness":self.details.thickness.get(),"apply_origins":self.apply_origins.get(),
                 "contrast":self.window.get(),"invert":self.invert.get(),"markers":self.show_marks.get(),
-                "depth":self.depth.get(),"mode":self.mode.get()}
+                "depth":self.depth.get(),"mode":self.mode.get(),
+                "ring_diameter_A":self.ring_diameter_A}
 
     def save_session(self,ask=False):
         if not self.project:
@@ -1744,6 +1813,8 @@ class App:
         self.show_marks.set(d.get("markers") is not False)
         depth = str(d.get("depth","1"))
         self.depth.set(depth if depth.isdecimal() and len(depth)<=3 and int(depth)<=100 else "1")
+        diameter = valid_ring_diameter(d.get("ring_diameter_A")) or DEFAULT_RING_DIAMETER_A
+        self.ring_diameter_text.set(f"{diameter:.15g}")
         mode = d.get("mode")
         self.mode.set(mode if mode in ("Inspect","Add","Remove","Assign") else "Inspect")
         entry = d.get("active")

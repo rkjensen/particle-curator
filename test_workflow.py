@@ -122,6 +122,81 @@ class WorkflowTests(unittest.TestCase):
             finally:
                 root.destroy()
 
+    def test_particle_rings_physical_size_selection_and_session(self):
+        import tkinter as tk
+        from demo import generate
+        from particle_curator import App,PICK_LINE_WIDTH,PICK_SELECTED,PICK_EXISTING,PICK_ADDED
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            star = generate(folder)
+            root = tk.Tk()
+            app = App(root)
+            try:
+                app.open_star(star)
+                app.open_folder(folder)
+                root.update()
+                app.ring_diameter_text.set("150")
+                app.draw_now()
+                def ring(i):
+                    return next(j for j in app.canvas.find_withtag(f"particle:{i}")
+                                if "particle-ring" in app.canvas.gettags(j))
+                i = app.visible[0][0]
+                r = ring(i)
+                bounds = app.canvas.coords(r)
+                self.assertEqual(app.canvas.itemcget(r,"outline"),PICK_EXISTING)
+                self.assertEqual(float(app.canvas.itemcget(r,"width")),PICK_LINE_WIDTH)
+                np.testing.assert_allclose([bounds[2]-bounds[0],bounds[3]-bounds[1]],
+                                           150*app.scale/app.sampling.volume[:2])
+                photo = app.photo
+                app.selected = i
+                app.schedule()
+                app.draw_now()
+                r = ring(i)
+                self.assertEqual(app.canvas.itemcget(r,"outline"),PICK_SELECTED)
+                np.testing.assert_allclose(app.canvas.coords(r),bounds)
+                self.assertEqual(float(app.canvas.itemcget(r,"width")),PICK_LINE_WIDTH)
+                self.assertIs(app.photo,photo)
+                app.mode.set("Add")
+                ox,oy = app.offset
+                app.left_click(SimpleNamespace(x=ox+247.5*app.scale,y=oy+148.5*app.scale,state=0))
+                app.draw_now()
+                added = app.selected
+                self.assertIn(added,app.project.add_ids)
+                a = app.canvas.coords(ring(added))
+                np.testing.assert_allclose([a[2]-a[0],a[3]-a[1]],[bounds[2]-bounds[0],bounds[3]-bounds[1]])
+                app.selected = None
+                app.schedule()
+                app.draw_now()
+                self.assertEqual(app.canvas.itemcget(ring(added),"outline"),PICK_ADDED)
+                np.testing.assert_allclose(app.canvas.coords(ring(added)),a)
+                app.ring_diameter_text.set("300")
+                app.draw_now()
+                b = app.canvas.coords(ring(added))
+                np.testing.assert_allclose([b[2]-b[0],b[3]-b[1]],2*np.array([a[2]-a[0],a[3]-a[1]]))
+                app.ring_diameter_text.set("nan")
+                app.draw_now()
+                self.assertEqual(app.ring_diameter_A,300)
+                np.testing.assert_allclose(app.canvas.coords(ring(added)),b)
+                self.assertIn("Invalid",app.ring_note.get())
+                app.ring_diameter_text.set("300")
+                app.zoom *= 1.25
+                app.schedule()
+                app.draw_now()
+                r = ring(i)
+                c = app.canvas.coords(r)
+                np.testing.assert_allclose([c[2]-c[0],c[3]-c[1]],300*app.scale/app.sampling.volume[:2])
+                state = folder/"rings.curation.json"
+                with patch("particle_curator.filedialog.asksaveasfilename",return_value=str(state)):
+                    self.assertTrue(app.save_session())
+                app.ring_diameter_text.set("500")
+                with patch.object(app,"confirm_discard",return_value=True):
+                    self.assertTrue(app.open_session(state))
+                root.update()
+                self.assertEqual(app.ring_diameter_A,300)
+                self.assertEqual(app.ring_diameter_text.get(),"300")
+            finally:
+                root.destroy()
+
     def test_scored_review_linked_lasso_session_and_export(self):
         import tkinter as tk
         from demo import generate

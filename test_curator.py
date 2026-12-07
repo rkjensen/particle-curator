@@ -8,6 +8,23 @@ from demo import generate, write_mrc
 from model import StarProject, Transform, Volume, match_volumes
 
 
+class RingGeometryTests(unittest.TestCase):
+    def test_physical_ring_geometry(self):
+        from particle_curator import particle_ring_radii,valid_ring_diameter
+        radii,calibrated = particle_ring_radii(200,[8,8,8],0,1,2)
+        self.assertTrue(calibrated)
+        np.testing.assert_allclose(radii,[25,25])
+        radii,calibrated = particle_ring_radii(200,[4,8,10],0,2,2)
+        self.assertTrue(calibrated)
+        np.testing.assert_allclose(radii,[50,20])
+        radii,calibrated = particle_ring_radii(200,[np.nan]*3,0,1,2)
+        self.assertFalse(calibrated)
+        np.testing.assert_allclose(radii,[6,6])
+        for bad in ("",0,-1,"nan","inf","oops",1e100):
+            self.assertIsNone(valid_ring_diameter(bad))
+        self.assertEqual(valid_ring_diameter("180.5"),180.5)
+
+
 class ProjectTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
