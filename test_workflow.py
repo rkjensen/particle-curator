@@ -282,7 +282,11 @@ class WorkflowTests(unittest.TestCase):
                        for x,y,z,c in [(15,15,32,a),(25,15,40,a),(15,25,43,b),
                                        (25,25,32,0),(20,20,60,b)]]
                 app.changed()
-                app.ring_diameter_text.set("500")
+                # Explicit equal diameters preserve the original mixed-species lasso fixture.
+                for species in (0,b,a):
+                    app.species_id=species
+                    app.refresh_species()
+                    app.ring_diameter_text.set("500")
                 app.depth.set("0")
                 app.set_slice(32)
                 root.update()
