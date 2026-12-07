@@ -406,6 +406,72 @@ class WorkflowTests(unittest.TestCase):
                 self.assertFalse(app.lasso_bar.winfo_ismapped())
             finally:root.destroy()
 
+    def test_species_diameters_and_gallery(self):
+        import tkinter as tk
+        from demo import write_mrc
+        from particle_curator import App
+        from particle_gallery import PAGE
+        with tempfile.TemporaryDirectory() as td:
+            folder=Path(td)
+            z,y,x=np.indices((64,64,64),dtype=np.float32)
+            write_mrc(folder/"A.mrc",x+2*y+3*z,voxel=(10,10,10))
+            write_mrc(folder/"B.mrc",x+2*y+3*z,voxel=(5,5,5))
+            root=tk.Tk();app=App(root)
+            try:
+                self.assertTrue(app.new_star(folder/"gallery.star",folder=folder,centered=False,pixel_size=10))
+                a,b=app.project.define_species("Ribosome"),app.project.define_species("Small complex")
+                app.species_id=a;app.refresh_species()
+                app.ring_diameter_text.set("500")
+                ia=app.project.add("A",[20,20,32],species=a)
+                for j in range(PAGE):
+                    app.project.add("A",[30+j%4,40+j//4,32],species=a)
+                ib=app.project.add("A",[40,20,32],species=b)
+                remote=app.project.add("B",[10,10,16],species=a)
+                app.species_id=b;app.refresh_species()
+                self.assertEqual(app.ring_diameter_A,200)
+                app.ring_diameter_text.set("100")
+                app.changed();app.set_slice(32);root.update();app.draw_now()
+                def width(i):
+                    bb=app.canvas.coords(app.ring_items[i][1]);return bb[2]-bb[0]
+                self.assertAlmostEqual(width(ia),5*width(ib))
+                app.set_slice(38);app.draw_now()
+                self.assertIn(ia,app.ring_items);self.assertNotIn(ib,app.ring_items)
+                app.species_id=a;app.refresh_species();app.schedule()
+                self.assertEqual(app.ring_diameter_A,500)
+                app.open_gallery();g=app.gallery
+                root.update()
+                self.assertEqual(len(g.ids),PAGE+1)
+                self.assertEqual(len(g.page_ids),PAGE)
+                g.turn(1);self.assertEqual(len(g.page_ids),1)
+                g.scope.set("All tomograms");g.refresh()
+                self.assertEqual(len(g.ids),PAGE+2)
+                g.turn(1)
+                self.assertIn(remote,g.page_ids)
+                deadline=time.monotonic()+3
+                while g.pending is not None and time.monotonic()<deadline:
+                    root.update();time.sleep(.005)
+                self.assertIsNone(g.pending)
+                self.assertEqual(len(g.photos),2)
+                g.jump(g.page_ids.index(remote))
+                self.assertEqual(app.selected,remote)
+                self.assertEqual(app.active,("star","B"))
+                np.testing.assert_allclose(app.selected_centre(),[20,20,32])
+                app.project.assign(remote,b);app.changed();app.draw_now()
+                self.assertNotIn(remote,g.ids)
+                app.species_id=b;app.refresh_species();app.schedule();app.draw_now()
+                self.assertIn(remote,g.ids);self.assertEqual(app.ring_diameter_A,100)
+                state=folder/"gallery.curation.json"
+                with patch("particle_curator.filedialog.asksaveasfilename",return_value=str(state)):
+                    self.assertTrue(app.save_session())
+                with patch.object(app,"confirm_discard",return_value=True):
+                    self.assertTrue(app.open_session(state))
+                root.update()
+                self.assertIsNone(app.gallery)
+                self.assertEqual(app.species_diameter(a),500)
+                self.assertEqual(app.species_diameter(b),100)
+                self.assertEqual(app.ring_diameter_A,100)
+            finally:root.destroy()
+
     def test_scored_review_linked_lasso_session_and_export(self):
         import tkinter as tk
         from demo import generate
