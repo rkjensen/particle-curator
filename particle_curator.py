@@ -43,43 +43,73 @@ def format_xyz(values, empty="unavailable"):
     return ", ".join(f"{v:.7g}" for v in values)
 
 
+def default_manual_pixel_size(volume):
+    """Only default to a known, isotropic MRC sampling."""
+    if volume is None:
+        return None
+    v = np.asarray(volume.voxel, dtype=float)
+    if v.shape == (3,) and np.all(np.isfinite(v)) and np.all(v > 0) and np.allclose(v,v[0],rtol=1e-5,atol=1e-6):
+        return float(v[0])
+    return None
+
+
 class NewStarDialog(simpledialog.Dialog):
-    """Choose a coordinate format without requiring an existing STAR."""
+    """Choose format and physical sampling without requiring an input STAR."""
+    def __init__(self,parent,volume=None,**kwargs):
+        self.volume = volume
+        self.default_pixel_size = default_manual_pixel_size(volume)
+        super().__init__(parent,**kwargs)
+
     def body(self, master):
+        master.configure(bg=BG,padx=12,pady=8)
+        self.configure(bg=BG)
         self.format = tk.StringVar(value="relion4")
-        self.binning = tk.StringVar(value="1")
+        # Preserve the MRC value to floating-point precision, not a rounded bin.
+        self.pixel_size = tk.StringVar(value="" if self.default_pixel_size is None else f"{self.default_pixel_size:.15g}")
         ttk.Label(master,text="Coordinate format",style="Title.TLabel").pack(anchor="w",pady=(0,8))
         ttk.Radiobutton(master,text="RELION 4 — XYZ pixels (default)",
                         variable=self.format,value="relion4").pack(anchor="w")
         ttk.Radiobutton(master,text="RELION 5 — centered Å",
                         variable=self.format,value="relion5").pack(anchor="w",pady=(4,8))
-        ttk.Label(master,text="RELION 4: coordinate pixels per tomogram voxel").pack(anchor="w")
-        entry = ttk.Entry(master,textvariable=self.binning,width=14)
+        self.pixel_label = ttk.Label(master,text="STAR coordinate pixel size (Å)")
+        self.pixel_label.pack(anchor="w")
+        entry = ttk.Entry(master,textvariable=self.pixel_size,width=16)
         entry.pack(anchor="w",pady=(3,4))
-        ttk.Label(master,text="Use 4 for a 4× binned reconstruction on an unbinned\n"
-                 "coordinate grid; use 1 for the displayed voxel grid.\n"
-                 "Coordinates are zero-based. RELION 5 uses the MRC voxel size.",
-                 justify="left").pack(anchor="w",pady=(0,8))
+        source = (f"MRC header: {self.volume.path.name} — {format_xyz(self.volume.voxel)} Å/voxel"
+                  if self.volume is not None else "No readable tomogram header.")
+        ttk.Label(master,text=source,style="Dim.TLabel",wraplength=460).pack(anchor="w")
+        if self.default_pixel_size is None:
+            ttk.Label(master,text="Missing or anisotropic sampling: enter the desired scalar pixel size.",
+                      foreground=GOLD,wraplength=460).pack(anchor="w",pady=(3,0))
+        note = ttk.Label(master,justify="left",wraplength=460)
+        note.pack(anchor="w",pady=(6,8))
         def toggle(*_):
-            entry.state(["disabled"] if self.format.get()=="relion5" else ["!disabled"])
+            centered = self.format.get()=="relion5"
+            self.pixel_label.configure(text="Reference pixel size (Å)" if centered else "STAR coordinate pixel size (Å)")
+            note.configure(text=("Centered coordinates use each tomogram's calibrated voxel size. "
+                                 "The entered reference sampling is recorded as metadata only." if centered else
+                                 "Default: displayed tomogram sampling. For RELION 4 extraction, enter the actual "
+                                 "tilt-series coordinate-grid sampling if different. Coordinates are zero-based."))
         self.format.trace_add("write",toggle)
+        toggle()
         return entry
 
     def validate(self):
         try:
-            factor = 1.0 if self.format.get()=="relion5" else float(self.binning.get())
-            if not math.isfinite(factor) or factor<=0:
+            apix = float(self.pixel_size.get())
+            if not math.isfinite(apix) or apix<=0:
                 raise ValueError
         except ValueError:
-            messagebox.showerror("Invalid binning","Enter a positive finite number.",parent=self)
+            messagebox.showerror("Invalid pixel size","Enter a positive finite pixel size in Å.",parent=self)
             return False
-        self.result = (self.format.get()=="relion5",factor)
+        self.result = (self.format.get()=="relion5",apix)
         return True
 
 
 class SamplingDialog(simpledialog.Dialog):
-    def __init__(self,parent,settings,result,centered,legacy_origins=False):
+    def __init__(self,parent,settings,result,centered,legacy_origins=False,fixed_grid=False):
         self.settings,self.sampling,self.centered = settings,result,centered
+        self.fixed_grid = fixed_grid
         self.legacy_origins = legacy_origins
         super().__init__(parent,title="Pixel size and coordinates")
 
@@ -88,7 +118,7 @@ class SamplingDialog(simpledialog.Dialog):
         self.configure(bg=BG)
         d,s = self.settings,self.sampling
         rows = [("Volume voxel size (Å)",s.volume,s.volume_source,"volume_override")]
-        if not self.centered:
+        if not self.centered and not self.fixed_grid:
             rows.append(("STAR coordinate pixel size (Å)",s.coordinate,s.coordinate_source,"coordinate_override"))
             ratio = d.get("factor_override")
             rows.append(("STAR pixels per volume voxel (optional)",s.factor if ratio is None else ratio,
@@ -109,7 +139,10 @@ class SamplingDialog(simpledialog.Dialog):
             if i == 0:
                 first = field
         y = 3*len(rows)
-        if not self.centered:
+        if self.fixed_grid:
+            ttk.Label(master,text=f"STAR coordinate grid: {format_xyz(s.coordinate)} Å/px (fixed, zero-based)",
+                      style="Dim.TLabel").grid(row=y,column=0,columnspan=3,sticky="w")
+        elif not self.centered:
             ttk.Label(master,text="STAR index base").grid(row=y,column=0,sticky="w")
             self.base = tk.StringVar(value=str(d.get("base",0)))
             ttk.Combobox(master,textvariable=self.base,state="readonly",
@@ -146,7 +179,7 @@ class SamplingDialog(simpledialog.Dialog):
                 if len(xyz)!=3 or not all(math.isfinite(x) and x>0 for x in xyz):
                     raise ValueError()
                 result[key] = np.array(xyz)
-            if not self.centered:
+            if not self.centered and not self.fixed_grid:
                 result["base"] = int(self.base.get())
         except ValueError:
             messagebox.showerror("Invalid sampling","Enter a positive number or three positive numbers.",parent=self)
@@ -526,7 +559,7 @@ class App:
         if self.confirm_discard():
             self.root.destroy()
 
-    def new_star(self, path=None, *, folder=None, centered=None, binning=1.0):
+    def new_star(self, path=None, *, folder=None, centered=None, pixel_size=None):
         """Start manual picking; do not mutate the active project on cancellation."""
         folder = folder or self.folder or filedialog.askdirectory(
             parent=self.root,title="Select tomogram folder for manual picking")
@@ -544,11 +577,28 @@ class App:
         except (OSError,ValueError) as e:
             messagebox.showerror("Could not start manual picking",str(e),parent=self.root)
             return False
+        # Preserve the current tomogram if it belongs to the selected folder.
+        # Otherwise choose the first readable volume in deterministic name order.
+        seed_volume = self.volume if self.volume is not None and self.volume.path in files else None
+        if seed_volume is None:
+            for name in sorted(mappings,key=lambda n:n.casefold()):
+                try:
+                    seed_volume = Volume(mappings[name])
+                    break
+                except (OSError,ValueError):
+                    continue
+        prefer = next((("star",n) for n,v in mappings.items()
+                       if seed_volume is not None and v == seed_volume.path),None)
         if centered is None:
-            dialog = NewStarDialog(self.root,title="New particle STAR")
+            dialog = NewStarDialog(self.root,volume=seed_volume,title="New particle STAR")
             if dialog.result is None:
                 return False
-            centered,binning = dialog.result
+            centered,pixel_size = dialog.result
+        elif pixel_size is None:
+            pixel_size = default_manual_pixel_size(seed_volume)
+        if pixel_size is None:
+            messagebox.showerror("Pixel size required","Enter the coordinate pixel size in Å.",parent=self.root)
+            return False
         path = path or filedialog.asksaveasfilename(
             parent=self.root,title="Create new particle STAR",initialdir=str(folder),
             initialfile="manual_particles.star",defaultextension=".star",
@@ -556,7 +606,7 @@ class App:
         if not path or not self.confirm_discard():
             return False
         try:
-            project = StarProject.create_manual(path,centered=centered,binning=binning)
+            project = StarProject.create_manual(path,centered=centered,pixel_size=pixel_size)
             sampling = StarSampling(project.text)
         except (OSError,ValueError) as e:
             messagebox.showerror("Could not create STAR",str(e),parent=self.root)
@@ -568,7 +618,7 @@ class App:
         self.entries = {}
         self.query.set("")
         self.last_output = Path(path).absolute()
-        self.rebuild()
+        self.rebuild(prefer=prefer)
         self.mode.set("Add")
         self.session_dirty = False
         self.summary()
@@ -747,14 +797,17 @@ class App:
         v = self.volume
         xy = " × ".join(str(int(x)) for x in v.dims)
         name,_ = self.entries[self.active]
+        fixed_grid = self.project.has_manual_sampling and not self.project.centered
         self.sampling = result = self.star_sampling.resolve(
             name, v.voxel, self.project.optics_for(name) if name else (),
-            volume_override=d.get("volume_override"),coordinate_override=d.get("coordinate_override"))
+            volume_override=d.get("volume_override"),coordinate_override=None if fixed_grid else d.get("coordinate_override"))
         self.transform_error = ""
         self.transform = None
         try:
-            manual_ratio = d.get("factor_override")
+            manual_ratio = None if fixed_grid else d.get("factor_override")
             factor = result.factor if manual_ratio is None else manual_ratio
+            if fixed_grid and (result.coordinate is None or not np.isfinite(result.volume).all()):
+                raise ValueError("Set the volume voxel size in Å before picking; the STAR grid is fixed.")
             if (not self.project.centered and self.project.manual_binning is not None
                     and manual_ratio is None and d.get("coordinate_override") is None):
                 factor = np.repeat(self.project.manual_binning, 3)
@@ -762,7 +815,7 @@ class App:
                     self.sampling = result = replace(result, coordinate=result.volume/factor,
                         coordinate_source="Manual project coordinate-grid ratio",
                         warnings=tuple(w for w in result.warnings if "assumes 1:1" not in w))
-            self.transform = Transform(self.project.centered,v.dims,result.volume,factor,d.get("base",0))
+            self.transform = Transform(self.project.centered,v.dims,result.volume,factor,0 if fixed_grid else d.get("base",0))
         except ValueError as e:
             self.transform_error = str(e)
         if self.project.centered:
@@ -773,7 +826,7 @@ class App:
                 mode += " (manual)"
             elif self.project.manual_binning is not None and d.get("coordinate_override") is None:
                 mode += " (new STAR grid)"
-            mode += f"  |  index base {d.get('base',0)}"
+            mode += f"  |  index base {0 if fixed_grid else d.get('base',0)}"
         self.coord.set(f"{xy} voxels  |  {mode}")
         detail = f"Volume: {format_xyz(result.volume)} Å/voxel ({result.volume_source})"
         if result.coordinate is not None:
@@ -823,7 +876,8 @@ class App:
             return
         d = self.views[self.volume.path]
         dialog = SamplingDialog(self.root,d,self.sampling,self.project.centered,
-                                self.origin_model.has_legacy)
+                                self.origin_model.has_legacy,
+                                fixed_grid=self.project.has_manual_sampling and not self.project.centered)
         if dialog.result is None:
             return
         d.update(dialog.result)

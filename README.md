@@ -34,10 +34,18 @@ The two tomograms should show 5 and 3 picks after you reopen the exported STAR.
 
 1. Click **New STAR…** (Ctrl+N). Choose a tomogram folder if one is not already open.
 2. Select **RELION 4 — XYZ pixels** (default), or optionally RELION 5 centered Å.
-   For RELION 4 enter the coordinate-grid ratio: 4 for a 4× binned tomogram
-   with unbinned coordinates, or 1 for picks in the displayed voxel grid.
-   Coordinates are zero-based. The ratio is recorded in a Particle Curator
-   comment for reopening; RELION ignores the comment.
+   Enter the STAR coordinate pixel size in Å; the default is the active MRC's
+   isotropic voxel size (or the first readable tomogram when none is open).
+   Missing/anisotropic MRC sampling requires explicit input. E.g. 8 Å/voxel
+   with a 2 Å STAR grid stores XYZ multiplied by 4. Each volume's calibrated
+   voxel size is used separately; the STAR grid is fixed and zero-based.
+   RELION 4 stores the selected value as `rlnTomoTiltSeriesPixelSize` in
+   `data_optics` with a linked optics group. For downstream RELION 4 use the
+   actual tilt-series coordinate sampling, not necessarily the binned MRC
+   sampling. No actual tilt-series sampling is independently inferred.
+   RELION 5 uses physical centered coordinates and stores the selected
+   reference sampling as app-supported `rlnCoordinatePixelSize` metadata only
+   (not a RELION 5-required field). Older binning-based projects still reopen.
 3. Choose a new output `.star` filename. Existing files are never overwritten
    at creation. Volumes are named automatically using unique stems (relative
    filenames for duplicate stems). Verify names against your RELION tomogram set;
@@ -46,7 +54,7 @@ The two tomograms should show 5 and 3 picks after you reopen the exported STAR.
    species, use Undo/Redo, and press Ctrl+S to write the selected output STAR.
 
 The STAR is a coordinate list, not an extracted or refinement-ready particle
-set. No optics or CTF values are fabricated. Use the actual RELION tomogram
+set. Only the explicitly selected sampling and a linking optics group are written; no CTF or extracted-image metadata are fabricated. Use the actual RELION tomogram
 metadata and extraction workflow downstream. Keep the hidden sibling
 `.NAME.star.manual-source.star` if you save curation sessions: it is the
 unchanged empty baseline needed to restore edits. The exported STAR can be

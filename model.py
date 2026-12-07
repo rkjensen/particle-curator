@@ -21,6 +21,7 @@ REFERENCES = {"rlnImageName", "rlnCtfImage", "rlnReconstructImageName",
 SPECIES_COMMENT = re.compile(r"^# ParticleCurator species-map v1 ([^\r\n]*)\r?\n?", re.MULTILINE)
 CLASS = "rlnClassNumber"
 MANUAL_MARKER = "# ParticleCurator manual-picking v1"
+MANUAL_SAMPLING_MARKER = "# ParticleCurator manual-picking v2"
 
 ZERO_FIELDS = {p+a+s for p in ("rlnOrigin",) for a in "XYZ" for s in ("", "Angst", "Angstrom")}
 ZERO_FIELDS |= {"rlnAngle"+a+s for a in ("Rot", "Tilt", "Psi") for s in ("", "Prior")}
@@ -64,16 +65,24 @@ def token_line(tokens):
 
 class StarProject:
     @classmethod
-    def create_manual(cls, output, *, centered=False, binning=1.0):
+    def create_manual(cls, output, *, pixel_size, centered=False):
         """Create a coordinate-only STAR and immutable source for sessions."""
         output = Path(output).absolute()
         if output.suffix.lower() != ".star":
             raise ValueError("Choose a filename ending in .star.")
-        binning = float(binning)
-        if not math.isfinite(binning) or binning <= 0:
-            raise ValueError("Reconstruction binning must be positive and finite.")
-        cols = ("rlnTomoName",) + (CENTERED if centered else PIXELS)
-        text = f"{MANUAL_MARKER} binning={binning:.17g}\n\ndata_particles\n\nloop_\n"
+        pixel_size = float(pixel_size)
+        if not math.isfinite(pixel_size) or pixel_size <= 0:
+            raise ValueError("Pixel size must be positive and finite (Å).")
+        # RELION 4 uses a pixel coordinate grid, conventionally the tilt-series
+        # grid. The user selects its sampling; no extracted-image size or CTF
+        # information is inferred. Centered Å coordinates have no pixel grid;
+        # store the selected reference sampling separately in an app-supported
+        # coordinate sampling field, not as measured tilt-series metadata.
+        label = "rlnCoordinatePixelSize" if centered else "rlnTomoTiltSeriesPixelSize"
+        cols = ("rlnTomoName",) + (CENTERED if centered else PIXELS) + ("rlnOpticsGroup",)
+        text = f"{MANUAL_SAMPLING_MARKER}\n\ndata_optics\n\nloop_\n"
+        text += "_rlnOpticsGroup #1\n_rlnOpticsGroupName #2\n" + f"_{label} #3\n"
+        text += f"1 manual {pixel_size:.17g}\n\ndata_particles\n\nloop_\n"
         text += "".join(f"_{c} #{i}\n" for i,c in enumerate(cols,1))
         source = output.with_name("." + output.name + ".manual-source.star")
         created = []
@@ -105,10 +114,14 @@ class StarProject:
         return None
 
     @property
+    def has_manual_sampling(self):
+        return MANUAL_SAMPLING_MARKER in self.text.splitlines()
+
+    @property
     def display_name(self):
         name = self.path.name
         suffix = ".manual-source.star"
-        if self.manual_binning is not None and name.startswith(".") and name.endswith(suffix):
+        if (self.has_manual_sampling or self.manual_binning is not None) and name.startswith(".") and name.endswith(suffix):
             return name[1:-len(suffix)]
         return name
 
