@@ -32,6 +32,15 @@ class LassoTests(unittest.TestCase):
         self.assertEqual(self.select(scope="tomogram", viewport=(3, 15)), [2, 17])
         self.assertEqual(self.select(scope="slab", depth=0), [2, 7])
 
+    def test_visible_scope_uses_rendered_ids_not_center_depth(self):
+        # IDs 12 and 17 have centers outside the current slice; only 12
+        # intersects the rendered sphere in this example. 22 is outside polygon.
+        self.assertEqual(self.select(scope="visible",visible_ids={2,12,22}),[2,12])
+        self.assertEqual(self.select(scope="visible",visible_ids=set()),[])
+        self.assertEqual(self.select(scope="visible",visible_ids={2,32,37}),[2])
+        with self.assertRaises(ValueError):
+            self.select(scope="visible")
+
     def test_canvas_transform_and_other_plane(self):
         # XZ at Y==2 : XZ(2,2) and XZ(3,2.45). Canvas X uses a different origin.
         self.assertEqual(self.select(area=[(3, 5), (5, 5), (8, 8), (3, 8)],

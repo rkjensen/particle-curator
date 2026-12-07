@@ -3,13 +3,15 @@ import numpy as np
 
 
 def lasso_ids(ids, xyz, polygon, *, axes, slice_index, scope, depth, dims,
-              offset, scale, viewport):
+              offset, scale, viewport, visible_ids=None):
     """Return IDs within a polygon of canvas coordinates, in input order.
 
     `axes` gives the horizontal, vertical and normal dimensions as XYZ
     indices. `viewport` is canvas width and height in screen pixels. For
     slice/slab, `depth` is the slab's neighboring planes on either side
     (ignored for single-slice mode). Tomogram mode projects all depths.
+    Visible mode uses explicit IDs from the rendered overlay, with no slab
+    restriction. The polygon still encloses particle centres, not ring edges.
     Only centers inside both the volume and the viewport can be selected.
     Self-intersecting lassos use odd-even filling; edges belong to the lasso.
     """
@@ -20,8 +22,10 @@ def lasso_ids(ids, xyz, polygon, *, axes, slice_index, scope, depth, dims,
     a, b, normal = axes
     if tuple(sorted((a, b, normal))) != (0, 1, 2):
         raise ValueError("Plane axes must be a permutation of XYZ.")
-    if scope not in {"slice", "slab", "tomogram"}:
-        raise ValueError("Lasso scope must be slice, slab, or tomogram.")
+    if scope not in {"visible", "slice", "slab", "tomogram"}:
+        raise ValueError("Lasso scope must be visible, slice, slab, or tomogram.")
+    if scope == "visible" and visible_ids is None:
+        raise ValueError("Visible scope requires rendered particle IDs.")
     if ids.ndim == 1 and not len(ids) and not xyz.size:
         xyz = xyz.reshape((0, 3))
     if ids.ndim != 1 or xyz.shape != (len(ids), 3):
@@ -51,7 +55,9 @@ def lasso_ids(ids, xyz, polygon, *, axes, slice_index, scope, depth, dims,
         return ids[:0]
 
     eligible = np.all((xyz >= -.5) & (xyz < dims-.5), axis=1)
-    if scope != "tomogram":
+    if scope == "visible":
+        eligible &= np.fromiter((i in visible_ids for i in ids),dtype=bool,count=len(ids))
+    elif scope != "tomogram":
         if not np.isfinite(slice_index):
             raise ValueError("Slice index must be finite.")
         extent = 0.50001

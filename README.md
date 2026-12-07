@@ -91,7 +91,8 @@ are unchanged.
    supported. All visible ring centres remain selectable. Turn Sphere sections
    off to restore the previous fixed-diameter slab markers (dashed away from
    the central slice). **Slab ±** controls that legacy display and centre-based
-   slab lasso edits, independent of sphere visibility. It does not change the
+   slab lasso edits when that optional scope is selected. The default lasso
+   follows the visible sphere intersections. It does not change the
    Z coordinate of a new pick. The sphere setting is saved in curation sessions.
    Unknown sampling falls back to the slab preview. Undo/redo work across all volumes.
 4. **Save STAR** saves all edits across all tomograms, not just the current view.
@@ -141,13 +142,20 @@ curation sessions, not in the exported STAR.
 
 ### Batch lasso
 
-Click **Lasso** (or press **L**). Choose **Current slice**, **Visible slab**
-(using the Depth setting), or **Whole tomogram**. Whole-tomogram mode projects
-picks from all depths onto the current plane, including picks not currently
-visible in the overlay. Then choose **Remove** or **Assign to active species**,
-draw around the picks, and confirm the preview count. **Show only active**
-also filters lasso candidates. Press **Esc** to cancel. A whole lasso action
-is one Undo/Redo step.
+Click **Lasso** (or press **L**). The default **All visible particles**
+selects any rendered particle whose projected centre is inside the lasso,
+including spherical cross-sections on neighbouring slices. Hidden or
+out-of-slice particles are not selected. Optional scopes **Current slice
+centres**, **Centre slab** (Slab ± setting), and **Whole tomogram** retain
+centre-based selection; whole-tomogram mode projects all depths, even
+particles not visible in the overlay.
+
+Choose **All species** (including unassigned) or **Active species only**,
+then **Remove** or **Assign to active species**. The **Show only active**
+display filter still protects hidden species in every scope: turn it off
+to work across all species. For reassignment of other species, select All
+species. Draw around particle centres and confirm the preview count and
+scope. Press **Esc** to cancel. A whole lasso action is one Undo/Redo step.
 
 ### Resumable sessions
 
