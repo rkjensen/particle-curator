@@ -536,6 +536,31 @@ class Volume:
         key[2-axis] = index
         return self.data[tuple(key)]
 
+    def mean_slab(self, axis, index, radius):
+        """Arithmetic mean of real density in +/- radius slices, clipped at edges.
+
+        Axis is XYZ, data is ZYX. Ignore nonfinite voxels per pixel. Read a
+        plane at a time from the read-only memmap: memory does not grow with
+        slab thickness. Radius zero preserves the original fast slice path.
+        """
+        if axis not in (0,1,2) or not 0 <= index < int(self.dims[axis]):
+            raise ValueError("Invalid slab plane or index.")
+        if not isinstance(radius,(int,np.integer)) or not 0 <= radius <= 100:
+            raise ValueError("Slab radius must be an integer from 0 to 100.")
+        if radius == 0:
+            return self.plane(axis,index)
+        lo=max(0,index-radius)
+        hi=min(int(self.dims[axis]),index+radius+1)
+        shape=self.plane(axis,index).shape
+        total=np.zeros(shape,dtype=np.float32)
+        count=np.zeros(shape,dtype=np.uint16)
+        for k in range(lo,hi):
+            src=np.asarray(self.plane(axis,k),dtype=np.float32)
+            finite=np.isfinite(src)
+            np.add(total,src,out=total,where=finite)
+            count+=finite
+        return np.divide(total,count,out=np.full_like(total,np.nan),where=count>0)
+
 
 class Transform:
     def __init__(self, centered, dims, voxel, factor=1.0, base=0):

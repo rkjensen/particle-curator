@@ -410,6 +410,69 @@ class WorkflowTests(unittest.TestCase):
                 self.assertFalse(app.lasso_bar.winfo_ismapped())
             finally:root.destroy()
 
+    def test_image_slab_changes_rendered_pixels_and_preserves_pick_depth(self):
+        import tkinter as tk
+        from demo import write_mrc
+        from particle_curator import App
+        with tempfile.TemporaryDirectory() as td:
+            folder=Path(td)
+            rng=np.random.default_rng(42)
+            data=rng.normal(size=(24,32,40)).astype(np.float32)
+            # Distinct spatial features in adjacent slices, not just offsets
+            # that disappear when contrast normalization is applied.
+            data[10,5:14,8:20]+=30
+            data[12,17:25,20:30]+=30
+            write_mrc(folder/"A.mrc",data,voxel=(10,10,10))
+            root=tk.Tk();app=App(root)
+            try:
+                self.assertTrue(app.new_star(folder/"slab.star",folder=folder,centered=False,pixel_size=10))
+                i=app.project.add("A",[20,15,11])
+                app.changed();app.set_slice(11);root.update();app.draw_now()
+                app.depth.set("0")
+                app.draw_now()
+                visible=set(app.ring_items)
+                self.assertIn(i,visible)
+                self.assertEqual(app.image_slab.get(),"0")
+                single=np.array(app.gray_cache[app.viewport_key[0]])
+                with patch.object(app.volume,"mean_slab",wraps=app.volume.mean_slab) as mean:
+                    app.image_slab.set("1");app.draw_now()
+                    mean.assert_called_once_with(2,11,1)
+                    average=np.array(app.gray_cache[app.viewport_key[0]])
+                    self.assertFalse(np.array_equal(single,average))
+                    self.assertEqual(app.image_slab_note.get(),"3 Z slice(s) averaged (10–12)")
+                    self.assertEqual(set(app.ring_items),visible)
+                    self.assertEqual(app.depth.get(),"0")
+                    app.image_slab.set("0");app.draw_now()
+                    self.assertEqual(mean.call_count,1) # cached single slice
+                    np.testing.assert_array_equal(np.array(app.gray_cache[app.viewport_key[0]]),single)
+                app.image_slab.set("2")
+                app.set_slice(0);app.draw_now()
+                self.assertEqual(app.image_slab_note.get(),"3 Z slice(s) averaged (0–2)")
+                state=folder/"slab.curation.json"
+                with patch("particle_curator.filedialog.asksaveasfilename",return_value=str(state)):
+                    self.assertTrue(app.save_session())
+                app.image_slab.set("0")
+                with patch.object(app,"confirm_discard",return_value=True):
+                    self.assertTrue(app.open_session(state))
+                root.update()
+                self.assertEqual(app.image_slab.get(),"2")
+                self.assertEqual(app.depth.get(),"0")
+                # Gallery selector must regenerate actual averaged cutouts.
+                app.open_gallery();g=app.gallery
+                deadline=time.monotonic()+3
+                while g.pending is not None and time.monotonic()<deadline:
+                    root.update();time.sleep(.005)
+                self.assertIn(0,g.photos)
+                from particle_gallery import crop_thumbnail
+                with patch("particle_gallery.crop_thumbnail",wraps=crop_thumbnail) as crop:
+                    g.thickness.set("5");g.refresh()
+                    deadline=time.monotonic()+3
+                    while g.pending is not None and time.monotonic()<deadline:
+                        root.update();time.sleep(.005)
+                    self.assertIn(0,g.photos)
+                    self.assertEqual(crop.call_args.args[5],5)
+            finally:root.destroy()
+
     def test_species_diameters_and_gallery(self):
         import tkinter as tk
         from demo import write_mrc

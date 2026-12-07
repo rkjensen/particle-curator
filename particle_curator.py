@@ -297,6 +297,8 @@ class App:
         self.plane = tk.StringVar(value="XY")
         self.slice_var = tk.DoubleVar(value=0)
         self.depth = tk.StringVar(value="1")
+        self.image_slab = tk.StringVar(value="0")
+        self.image_slab_note = tk.StringVar(value="1 slice")
         self.sphere_rings = tk.BooleanVar(value=True)
         self.default_species_diameter_A = DEFAULT_RING_DIAMETER_A
         self.species_diameters = {}
@@ -324,7 +326,7 @@ class App:
         self.mode.trace_add("write",self.tool_mode_changed)
         self.ring_diameter_text.trace_add("write",self.ring_diameter_changed)
         self.sphere_rings.trace_add("write",self.ring_mode_changed)
-        for state_var in (self.mode,self.window,self.invert,self.depth,self.show_marks):
+        for state_var in (self.mode,self.window,self.invert,self.depth,self.image_slab,self.show_marks):
             state_var.trace_add("write",lambda *a:self.session_change())
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.bind("<Destroy>",self.on_destroy,add="+")
@@ -579,7 +581,7 @@ class App:
         settings_row = ttk.Frame(settings,style="Card.TFrame")
         settings_row.pack(fill="x")
         ttk.Checkbutton(settings_row,text="Particles",variable=self.show_marks,command=self.schedule).pack(side="left")
-        ttk.Label(settings_row,text="Slab ±",style="CardDim.TLabel").pack(side="left",padx=(10,2))
+        ttk.Label(settings_row,text="Pick depth ±",style="CardDim.TLabel").pack(side="left",padx=(10,2))
         depth = ttk.Spinbox(settings_row,from_=0,to=100,width=3,textvariable=self.depth,command=self.schedule)
         depth.pack(side="left")
         self.depth.trace_add("write",lambda *a:self.schedule())
@@ -589,6 +591,13 @@ class App:
                   command=lambda v:self.schedule()).pack(side="left",padx=6)
         ttk.Checkbutton(settings_row,text="Invert",variable=self.invert,command=self.schedule).pack(side="left")
         ttk.Label(settings_row,textvariable=self.cursor,style="CardDim.TLabel").pack(side="right")
+        image_row = ttk.Frame(settings,style="Card.TFrame")
+        image_row.pack(fill="x",pady=(4,0))
+        ttk.Label(image_row,text="Slab average ±",style="CardDim.TLabel").pack(side="left",padx=(0,5))
+        self.image_slab_entry = ttk.Spinbox(image_row,from_=0,to=100,width=4,textvariable=self.image_slab)
+        self.image_slab_entry.pack(side="left")
+        ttk.Label(image_row,textvariable=self.image_slab_note,style="CardDim.TLabel").pack(side="left",padx=8)
+        self.image_slab.trace_add("write",lambda *a:self.schedule())
         foot = ttk.Frame(self.root,padding=(16,0,16,10))
         foot.pack(fill="x",side="bottom",before=body)
         ttk.Label(foot,text="Scroll: slice  /  Ctrl+scroll: zoom  /  Shift+drag: pan",
@@ -1138,6 +1147,17 @@ class App:
         self.point_cache = (ids,xyz)
         return self.point_cache
 
+    def image_slab_radius(self):
+        try:
+            radius = int(self.image_slab.get())
+            if not 0 <= radius <= 100:
+                raise ValueError
+        except ValueError:
+            self.image_slab_entry.state(["invalid"])
+            return 0
+        self.image_slab_entry.state(["!invalid"])
+        return radius
+
     def draw(self):
         self.pending = None
         canvas = self.canvas
@@ -1152,6 +1172,7 @@ class App:
             return
         if self.volume is None:
             self.slice_text.set("")
+            self.image_slab_note.set("Load a tomogram")
             self.ring_note.set("Load a calibrated tomogram")
             self.viewport_key = self.photo = None
             canvas.itemconfigure(self.base_image,image="")
@@ -1180,7 +1201,10 @@ class App:
         if self.batch_preview_scene is not None and self.batch_preview_scene != self.scene_key():
             self.clear_batch_preview(repaint=False)
             self.status.set("Lasso preview cleared because the view changed.")
-        params = (cx,k,self.invert.get(),self.window.get())
+        radius = self.image_slab_radius()
+        lo,hi = max(0,k-radius),min(int(dims[cx])-1,k+radius)
+        self.image_slab_note.set(f"{hi-lo+1} {'XYZ'[cx]} slice(s) averaged ({lo}–{hi})" if radius else f"Single {'XYZ'[cx]} slice")
+        params = (cx,k,self.invert.get(),self.window.get(),radius)
         viewport_key = (params,w,h,sw,ox,oy)
         if viewport_key != self.viewport_key:
             self.draw_image(vol,params,viewport_key)
@@ -1189,8 +1213,8 @@ class App:
     def draw_image(self,vol,params,viewport_key):
         im = self.gray_cache.get(params)
         if im is None:
-            cx,k,invert,contrast = params
-            src = vol.plane(cx,k)
+            cx,k,invert,contrast,radius = params
+            src = vol.mean_slab(cx,k,radius)
             step = max(1,int(math.sqrt(src.size/18000)))
             sample = src[::step,::step]
             finite = sample[np.isfinite(sample)].astype(np.float32)
@@ -1932,7 +1956,7 @@ class App:
                 "reviewed_tomograms":sorted(self.reviewed_tomos),"linked_views":self.detail_enabled.get(),
                 "linked_thickness":self.details.thickness.get(),"apply_origins":self.apply_origins.get(),
                 "contrast":self.window.get(),"invert":self.invert.get(),"markers":self.show_marks.get(),
-                "depth":self.depth.get(),"mode":self.mode.get(),
+                "depth":self.depth.get(),"image_slab":self.image_slab_radius(),"mode":self.mode.get(),
                 "ring_diameter_A":self.default_species_diameter_A,"sphere_rings":self.sphere_rings.get(),
                 "species_diameters_A":{str(k):v for k,v in self.species_diameters.items() if k==0 or k in self.project.species},
                 "lasso_scope":self.lasso_scope.get(),"lasso_species":self.lasso_species.get(),"lasso_action":self.lasso_action.get()}
@@ -2048,6 +2072,8 @@ class App:
         self.show_marks.set(d.get("markers") is not False)
         depth = str(d.get("depth","1"))
         self.depth.set(depth if depth.isdecimal() and len(depth)<=3 and int(depth)<=100 else "1")
+        radius = d.get("image_slab",0)
+        self.image_slab.set(str(radius) if type(radius) is int and 0<=radius<=100 else "0")
         self.default_species_diameter_A = valid_ring_diameter(d.get("ring_diameter_A")) or DEFAULT_RING_DIAMETER_A
         self.species_diameters = {k:value for k in [0,*self.project.species]
                                   if (value:=valid_ring_diameter(mapping("species_diameters_A").get(str(k)))) is not None}
