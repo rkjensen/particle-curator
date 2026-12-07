@@ -74,6 +74,22 @@ def particle_ring_radii(diameter_A, voxel, ax, bx, scale):
     return np.array([6.,6.]), False
 
 
+def sphere_section_factors(diameter_A, voxel, normal_axis, distances_vox):
+    """Fraction of the equatorial radius at each slice centre.
+
+    Zero denotes no nonzero intersection (including an exact tangent).
+    None denotes unavailable calibration. Use physical distances along the
+    slice normal, independent of the two in-plane voxel sizes.
+    """
+    if voxel is None:
+        return None
+    v = np.asarray(voxel,dtype=float)
+    if v.shape != (3,) or not np.all(np.isfinite(v)) or np.any(v <= 0):
+        return None
+    u = np.abs(np.asarray(distances_vox,dtype=float)) * v[normal_axis] / (diameter_A/2)
+    return np.sqrt(np.maximum(0.,1.-np.minimum(u,1.)**2))
+
+
 def default_manual_pixel_size(volume):
     """Only default to a known, isotropic MRC sampling."""
     if volume is None:
@@ -221,7 +237,7 @@ class SamplingDialog(simpledialog.Dialog):
 
 LASSO_SCOPES = (
     ("slice", "Current slice"),
-    ("slab", "Visible slab (Depth setting)"),
+    ("slab", "Centre slab (Slab ± setting)"),
     ("tomogram", "Whole tomogram (all depths projected)"),
 )
 
@@ -296,6 +312,7 @@ class App:
         self.plane = tk.StringVar(value="XY")
         self.slice_var = tk.DoubleVar(value=0)
         self.depth = tk.StringVar(value="1")
+        self.sphere_rings = tk.BooleanVar(value=True)
         self.ring_diameter_A = DEFAULT_RING_DIAMETER_A
         self.ring_diameter_text = tk.StringVar(value=f"{DEFAULT_RING_DIAMETER_A:g}")
         self.ring_note = tk.StringVar(value="")
@@ -315,6 +332,7 @@ class App:
         self.build()
         self.mode.trace_add("write",lambda *a:self.schedule())
         self.ring_diameter_text.trace_add("write",self.ring_diameter_changed)
+        self.sphere_rings.trace_add("write",self.ring_mode_changed)
         for state_var in (self.mode,self.window,self.invert,self.depth,self.show_marks):
             state_var.trace_add("write",lambda *a:self.session_change())
         root.protocol("WM_DELETE_WINDOW", self.close)
@@ -540,11 +558,12 @@ class App:
         self.ring_entry = ttk.Spinbox(ring_controls,from_=1,to=MAX_RING_DIAMETER_A,increment=10,
                                      width=8,textvariable=self.ring_diameter_text)
         self.ring_entry.pack(side="left")
+        ttk.Checkbutton(ring_controls,text="Sphere sections",variable=self.sphere_rings).pack(side="left",padx=(8,0))
         ttk.Label(ring_controls,textvariable=self.ring_note,style="CardDim.TLabel").pack(side="left",padx=(8,0))
         settings_row = ttk.Frame(settings,style="Card.TFrame")
         settings_row.pack(fill="x")
         ttk.Checkbutton(settings_row,text="Particles",variable=self.show_marks,command=self.schedule).pack(side="left")
-        ttk.Label(settings_row,text="Depth ±",style="CardDim.TLabel").pack(side="left",padx=(10,2))
+        ttk.Label(settings_row,text="Slab ±",style="CardDim.TLabel").pack(side="left",padx=(10,2))
         depth = ttk.Spinbox(settings_row,from_=0,to=100,width=3,textvariable=self.depth,command=self.schedule)
         depth.pack(side="left")
         self.depth.trace_add("write",lambda *a:self.schedule())
@@ -1163,6 +1182,10 @@ class App:
         self.canvas.itemconfigure(self.base_image,image=self.photo)
         self.viewport_key = viewport_key
 
+    def ring_mode_changed(self,*_):
+        self.session_change()
+        self.schedule()
+
     def ring_diameter_changed(self,*_):
         value = valid_ring_diameter(self.ring_diameter_text.get())
         self.ring_entry.state(["invalid"] if value is None else ["!invalid"])
@@ -1176,25 +1199,31 @@ class App:
         ids,xyz = self.get_points()
         voxel = self.sampling.volume if self.sampling is not None else self.volume.voxel
         (rx,ry),calibrated = particle_ring_radii(self.ring_diameter_A,voxel,ax,bx,sw)
+        distances = np.abs(xyz[:,cx]-k)
+        sections = sphere_section_factors(self.ring_diameter_A,voxel,cx,distances) if self.sphere_rings.get() else None
         if valid_ring_diameter(self.ring_diameter_text.get()) is None:
             self.ring_note.set(f"Invalid value — using {self.ring_diameter_A:g} Å")
-        elif not calibrated:
-            self.ring_note.set("Unknown voxel size — 12 px preview; use Pixel size…")
+        elif not calibrated or (self.sphere_rings.get() and sections is None):
+            self.ring_note.set("Unknown sampling — slab preview; use Pixel size…")
+        elif sections is not None:
+            self.ring_note.set("3D sphere · slab for lasso")
         else:
-            self.ring_note.set("Physical size · follows zoom")
+            self.ring_note.set("Fixed rings · slab depth")
         try:
             depth = max(0,int(self.depth.get()))+0.50001
         except ValueError:
             depth = 1.50001
         if self.show_marks.get() and xyz.size:
-            sel = (np.abs(xyz[:,cx]-k) <= depth) & np.all((xyz>=-.5)&(xyz<dims-.5),axis=1)
+            sel = (sections > 0 if sections is not None else distances <= depth) & np.all((xyz>=-.5)&(xyz<dims-.5),axis=1)
             indices = np.flatnonzero(sel)
             px = ox+(xyz[indices,ax]+.5)*sw
             py = oy+(xyz[indices,bx]+.5)*sw
-            onscreen = (px>-rx-4)&(px<w+rx+4)&(py>-ry-4)&(py<h+ry+4)
+            factors = sections[indices] if sections is not None else np.ones(len(indices))
+            rxs,rys = rx*factors,ry*factors
+            onscreen = (px>-rxs-4)&(px<w+rxs+4)&(py>-rys-4)&(py<h+rys+4)
             selected_species = self.species_id if self.only_species.get() else None
-            for i,x,y,dz in zip(ids[indices[onscreen]],px[onscreen],py[onscreen],
-                                  np.abs(xyz[indices[onscreen],cx]-k)):
+            for i,x,y,dz,prx,pry in zip(ids[indices[onscreen]],px[onscreen],py[onscreen],
+                                  distances[indices[onscreen]],rxs[onscreen],rys[onscreen]):
                 i = int(i)
                 c = self.project.classes[i]
                 if selected_species is not None and c != selected_species:
@@ -1205,8 +1234,8 @@ class App:
                 color = PICK_SELECTED if active else SPECIES_COLORS[(c-1)%len(SPECIES_COLORS)] if c else PICK_ADDED if added else PICK_EXISTING
                 # Both strokes use precisely the same bounding box for every
                 # state. Selection changes color, never diameter.
-                bbox = (x-rx,y-ry,x+rx,y+ry)
-                dash = (4,3) if dz>.5 else ()
+                bbox = (x-prx,y-pry,x+prx,y+pry)
+                dash = (4,3) if sections is None and dz>.5 else ()
                 tags = ("overlay",f"particle:{i}") + (("selected-ring",) if active else ())
                 canvas.create_oval(*bbox,outline=PICK_HALO,width=PICK_HALO_WIDTH,
                                    dash=dash,tags=tags+("particle-halo",))
@@ -1216,7 +1245,7 @@ class App:
                     mark = self.review_queue.marks.get(i)
                     if mark:
                         dot_color = {"keep":TEAL,"reject":"#ff7688","unsure":GOLD}[mark]
-                        canvas.create_oval(x+rx-2,y-ry-2,x+rx+3,y-ry+3,fill=dot_color,outline=PLOT,tags="overlay")
+                        canvas.create_oval(x+prx-2,y-pry-2,x+prx+3,y-pry+3,fill=dot_color,outline=PLOT,tags="overlay")
         canvas.tag_raise("selected-ring")
         # A low-profile viewer readout stays legible over either image contrast.
         label = f"{self.plane.get()}   /   {len(self.visible):,} visible   /   {self.zoom:.2g}× fit"
@@ -1601,7 +1630,8 @@ class App:
         return (self.active,self.plane.get(),int(self.slice_var.get()),self.zoom,self.pan,
                 self.offset,self.scale,self.canvas.winfo_width(),self.canvas.winfo_height(),
                 self.only_species.get(),self.species_id,self.apply_origins.get(),id(self.transform),
-                self.depth.get(),self.show_marks.get(),self.project.mark if self.project else 0)
+                self.depth.get(),self.show_marks.get(),self.sphere_rings.get(),self.ring_diameter_A,
+                self.project.mark if self.project else 0)
 
     def lasso_start(self,event):
         self.canvas.delete("lasso")
@@ -1700,7 +1730,7 @@ class App:
                 "linked_thickness":self.details.thickness.get(),"apply_origins":self.apply_origins.get(),
                 "contrast":self.window.get(),"invert":self.invert.get(),"markers":self.show_marks.get(),
                 "depth":self.depth.get(),"mode":self.mode.get(),
-                "ring_diameter_A":self.ring_diameter_A}
+                "ring_diameter_A":self.ring_diameter_A,"sphere_rings":self.sphere_rings.get()}
 
     def save_session(self,ask=False):
         if not self.project:
@@ -1815,6 +1845,7 @@ class App:
         self.depth.set(depth if depth.isdecimal() and len(depth)<=3 and int(depth)<=100 else "1")
         diameter = valid_ring_diameter(d.get("ring_diameter_A")) or DEFAULT_RING_DIAMETER_A
         self.ring_diameter_text.set(f"{diameter:.15g}")
+        self.sphere_rings.set(d.get("sphere_rings") is not False)
         mode = d.get("mode")
         self.mode.set(mode if mode in ("Inspect","Add","Remove","Assign") else "Inspect")
         entry = d.get("active")

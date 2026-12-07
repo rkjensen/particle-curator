@@ -140,6 +140,10 @@ class OriginGuiTests(unittest.TestCase):
                 app.open_folder(folder)
                 root.update()
                 app.depth.set("0")
+                # A 30 Å sphere intersects at most 2 neighbouring 5 Å slices;
+                # raw centres four slices away must remain invisible.
+                app.ring_diameter_text.set("30")
+                self.assertTrue(app.sphere_rings.get())
                 app.set_slice(8)
                 app.draw_now()
                 self.assertTrue(app.apply_origins.get())
