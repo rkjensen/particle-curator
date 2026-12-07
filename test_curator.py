@@ -14,6 +14,41 @@ class ProjectTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
+    def test_new_manual_star_default_relion4(self):
+        from model import PIXELS, CENTERED, manual_volume_names
+        output = self.root/"manual.star"
+        p = StarProject.create_manual(output,binning=4)
+        self.assertEqual(p.coord_cols,PIXELS)
+        self.assertEqual(p.manual_binning,4)
+        self.assertEqual(p.display_name,"manual.star")
+        self.assertFalse(p.rows)
+        original = p.path.read_bytes()
+        t = Transform(False,[40]*3,[8]*3,p.manual_binning)
+        i = p.add("tomo_A",t.stored([3,5,7]))
+        p.undo()
+        self.assertFalse(p.rows)
+        p.redo()
+        p.save(output)
+        q = StarProject(output)
+        self.assertEqual(q.xyz[0],(12.,20.,28.))
+        self.assertEqual(q.manual_binning,4)
+        self.assertEqual(p.path.read_bytes(),original)
+        before = output.read_bytes()
+        with self.assertRaises(FileExistsError):
+            StarProject.create_manual(output)
+        self.assertEqual(output.read_bytes(),before)
+        q = StarProject.create_manual(self.root/"centered.star",centered=True)
+        self.assertEqual(q.coord_cols,CENTERED)
+        paths = [self.root/"a"/"same.mrc",self.root/"b"/"same.rec",self.root/"unique.mrc"]
+        mapping = manual_volume_names(self.root,paths)
+        self.assertEqual(set(mapping),{"a/same.mrc","b/same.rec","unique"})
+        occupied = self.root/"occupied.star"
+        occupied.write_text("unchanged")
+        with self.assertRaises(FileExistsError):
+            StarProject.create_manual(occupied)
+        self.assertEqual(occupied.read_text(),"unchanged")
+        self.assertFalse((self.root/".occupied.star.manual-source.star").exists())
+
     def test_round_trip_across_tomograms(self):
         path = generate(self.root)
         p = StarProject(path)

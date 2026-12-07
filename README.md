@@ -1,4 +1,4 @@
-# Particle Curator 1.4
+# Particle Curator 1.5
 
 A local desktop viewer for manually editing 3D particle picks across a folder of
 cryo-ET tomograms. Open one STAR, switch between volumes, and save one curated
@@ -30,6 +30,30 @@ In the demo, tomo_A's XY slice 28 contains an unmarked ring at roughly X=247,
 Y=148. Add it, switch to tomo_B and remove a marked particle, then save once.
 The two tomograms should show 5 and 3 picks after you reopen the exported STAR.
 
+## Start manual picking without an input STAR
+
+1. Click **New STAR…** (Ctrl+N). Choose a tomogram folder if one is not already open.
+2. Select **RELION 4 — XYZ pixels** (default), or optionally RELION 5 centered Å.
+   For RELION 4 enter the coordinate-grid ratio: 4 for a 4× binned tomogram
+   with unbinned coordinates, or 1 for picks in the displayed voxel grid.
+   Coordinates are zero-based. The ratio is recorded in a Particle Curator
+   comment for reopening; RELION ignores the comment.
+3. Choose a new output `.star` filename. Existing files are never overwritten
+   at creation. Volumes are named automatically using unique stems (relative
+   filenames for duplicate stems). Verify names against your RELION tomogram set;
+   manual mapping and per-volume pixel-size overrides remain available.
+4. The viewer enters **Add** mode. Left-click to pick, switch volumes, define
+   species, use Undo/Redo, and press Ctrl+S to write the selected output STAR.
+
+The STAR is a coordinate list, not an extracted or refinement-ready particle
+set. No optics or CTF values are fabricated. Use the actual RELION tomogram
+metadata and extraction workflow downstream. Keep the hidden sibling
+`.NAME.star.manual-source.star` if you save curation sessions: it is the
+unchanged empty baseline needed to restore edits. The exported STAR can be
+opened independently without this source. Per-volume calibration overrides
+remain session settings, not exported RELION metadata. Existing STAR imports
+are unchanged.
+
 ## Curate
 
 1. **Open STAR** and choose **Tomogram folder**. Subfolders are scanned for
@@ -56,6 +80,7 @@ The two tomograms should show 5 and 3 picks after you reopen the exported STAR.
 | XY / XZ / YZ | 1 / 2 / 3 |
 | Step through slices | Wheel or Up / Down; Shift+wheel steps by five |
 | Zoom / pan / fit | Ctrl+wheel / Shift+drag / F |
+| New STAR | Ctrl+N |
 | Undo / redo / save | Ctrl+Z / Ctrl+Y / Ctrl+S |
 
 ## Review, batch edit, and resume

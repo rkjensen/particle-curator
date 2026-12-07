@@ -1,5 +1,6 @@
 """Particle Curator desktop application. Run: python particle_curator.py"""
 from collections import OrderedDict
+from dataclasses import replace
 from pathlib import Path
 import argparse
 import math
@@ -8,7 +9,7 @@ from tkinter import filedialog, font, messagebox, simpledialog, ttk
 
 import numpy as np
 from PIL import Image, ImageTk
-from model import StarProject, Transform, Volume, VOLUME_EXTENSIONS, match_volumes, stem
+from model import StarProject, Transform, Volume, VOLUME_EXTENSIONS, match_volumes, stem, manual_volume_names
 from sampling import StarSampling
 from origins import OriginShifts, valid_voxel
 from batch import lasso_ids
@@ -40,6 +41,40 @@ def format_xyz(values, empty="unavailable"):
     if np.allclose(values,values[0]):
         return f"{values[0]:.7g}"
     return ", ".join(f"{v:.7g}" for v in values)
+
+
+class NewStarDialog(simpledialog.Dialog):
+    """Choose a coordinate format without requiring an existing STAR."""
+    def body(self, master):
+        self.format = tk.StringVar(value="relion4")
+        self.binning = tk.StringVar(value="1")
+        ttk.Label(master,text="Coordinate format",style="Title.TLabel").pack(anchor="w",pady=(0,8))
+        ttk.Radiobutton(master,text="RELION 4 — XYZ pixels (default)",
+                        variable=self.format,value="relion4").pack(anchor="w")
+        ttk.Radiobutton(master,text="RELION 5 — centered Å",
+                        variable=self.format,value="relion5").pack(anchor="w",pady=(4,8))
+        ttk.Label(master,text="RELION 4: coordinate pixels per tomogram voxel").pack(anchor="w")
+        entry = ttk.Entry(master,textvariable=self.binning,width=14)
+        entry.pack(anchor="w",pady=(3,4))
+        ttk.Label(master,text="Use 4 for a 4× binned reconstruction on an unbinned\n"
+                 "coordinate grid; use 1 for the displayed voxel grid.\n"
+                 "Coordinates are zero-based. RELION 5 uses the MRC voxel size.",
+                 justify="left").pack(anchor="w",pady=(0,8))
+        def toggle(*_):
+            entry.state(["disabled"] if self.format.get()=="relion5" else ["!disabled"])
+        self.format.trace_add("write",toggle)
+        return entry
+
+    def validate(self):
+        try:
+            factor = 1.0 if self.format.get()=="relion5" else float(self.binning.get())
+            if not math.isfinite(factor) or factor<=0:
+                raise ValueError
+        except ValueError:
+            messagebox.showerror("Invalid binning","Enter a positive finite number.",parent=self)
+            return False
+        self.result = (self.format.get()=="relion5",factor)
+        return True
 
 
 class SamplingDialog(simpledialog.Dialog):
@@ -216,7 +251,7 @@ class App:
             state_var.trace_add("write",lambda *a:self.session_change())
         root.protocol("WM_DELETE_WINDOW", self.close)
         root.bind("<Destroy>",self.on_destroy,add="+")
-        for key, action in {"<Control-s>": self.save, "<Control-Shift-S>": lambda:self.save(True),
+        for key, action in {"<Control-n>": self.new_star, "<Control-s>": self.save, "<Control-Shift-S>": lambda:self.save(True),
                             "<Control-z>":self.undo, "<Control-y>":self.redo,
                             "<Control-Shift-Z>": self.redo}.items():
             root.bind(key, lambda e,a=action: a())
@@ -286,6 +321,7 @@ class App:
         identity.pack(side="left",padx=(0,18))
         ttk.Label(identity,text="Particle Curator",style="Title.TLabel").pack(anchor="w")
         ttk.Label(identity,text="CRYO-ET  /  CURATION",style="Eyebrow.TLabel").pack(anchor="w")
+        ttk.Button(header,text="New STAR...",command=self.new_star).pack(side="left",padx=3)
         ttk.Button(header,text="Open STAR...",command=self.open_star).pack(side="left",padx=3)
         ttk.Button(header,text="Tomogram folder...",command=self.open_folder).pack(side="left",padx=3)
         session_menu = tk.Menu(self.root,tearoff=False,bg=SURFACE,fg=TEXT,
@@ -490,6 +526,55 @@ class App:
         if self.confirm_discard():
             self.root.destroy()
 
+    def new_star(self, path=None, *, folder=None, centered=None, binning=1.0):
+        """Start manual picking; do not mutate the active project on cancellation."""
+        folder = folder or self.folder or filedialog.askdirectory(
+            parent=self.root,title="Select tomogram folder for manual picking")
+        if not folder:
+            return False
+        folder = Path(folder).resolve()
+        try:
+            if not folder.is_dir():
+                raise ValueError("Choose a tomogram folder.")
+            files = sorted(p for p in folder.rglob("*")
+                           if p.is_file() and p.suffix.lower() in VOLUME_EXTENSIONS)
+            if not files:
+                raise ValueError("No supported MRC volumes found in this folder.")
+            mappings = manual_volume_names(folder,files)
+        except (OSError,ValueError) as e:
+            messagebox.showerror("Could not start manual picking",str(e),parent=self.root)
+            return False
+        if centered is None:
+            dialog = NewStarDialog(self.root,title="New particle STAR")
+            if dialog.result is None:
+                return False
+            centered,binning = dialog.result
+        path = path or filedialog.asksaveasfilename(
+            parent=self.root,title="Create new particle STAR",initialdir=str(folder),
+            initialfile="manual_particles.star",defaultextension=".star",
+            filetypes=[("STAR files","*.star")])
+        if not path or not self.confirm_discard():
+            return False
+        try:
+            project = StarProject.create_manual(path,centered=centered,binning=binning)
+            sampling = StarSampling(project.text)
+        except (OSError,ValueError) as e:
+            messagebox.showerror("Could not create STAR",str(e),parent=self.root)
+            return False
+        self.init_project(project,sampling)
+        self.folder = folder
+        self.overrides.update(mappings)
+        project.names.update(mappings)
+        self.entries = {}
+        self.query.set("")
+        self.last_output = Path(path).absolute()
+        self.rebuild()
+        self.mode.set("Add")
+        self.session_dirty = False
+        self.summary()
+        self.status.set(f"Created {self.last_output.name}. Click to add picks; Ctrl+S saves to this STAR.")
+        return True
+
     def open_star(self, path=None):
         path = path or filedialog.askopenfilename(parent=self.root,title="Open particle STAR",
                                     filetypes=[("STAR files","*.star"),("All files","*")])
@@ -589,7 +674,7 @@ class App:
             return
         p = self.project
         missing = sum(not bool(path) for name,path in self.entries.values() if name)
-        self.info.set(f"{p.path.name}\n{len(p.rows):,} picks  |  {len(p.add_ids):,} added  |  "
+        self.info.set(f"{p.display_name}\n{len(p.rows):,} picks  |  {len(p.add_ids):,} added  |  "
                       f"{p.initial_n + len(p.add_ids)-len(p.rows):,} removed"
                       + (f"\n{missing} STAR name(s) without a matched volume" if missing else "")
                       + ("\nUnsaved changes" if p.dirty else ""))
@@ -670,6 +755,13 @@ class App:
         try:
             manual_ratio = d.get("factor_override")
             factor = result.factor if manual_ratio is None else manual_ratio
+            if (not self.project.centered and self.project.manual_binning is not None
+                    and manual_ratio is None and d.get("coordinate_override") is None):
+                factor = np.repeat(self.project.manual_binning, 3)
+                if np.isfinite(result.volume).all():
+                    self.sampling = result = replace(result, coordinate=result.volume/factor,
+                        coordinate_source="Manual project coordinate-grid ratio",
+                        warnings=tuple(w for w in result.warnings if "assumes 1:1" not in w))
             self.transform = Transform(self.project.centered,v.dims,result.volume,factor,d.get("base",0))
         except ValueError as e:
             self.transform_error = str(e)
@@ -679,13 +771,15 @@ class App:
             mode = f"RELION XYZ px  |  {format_xyz(factor)} STAR px/voxel"
             if manual_ratio is not None:
                 mode += " (manual)"
+            elif self.project.manual_binning is not None and d.get("coordinate_override") is None:
+                mode += " (new STAR grid)"
             mode += f"  |  index base {d.get('base',0)}"
         self.coord.set(f"{xy} voxels  |  {mode}")
         detail = f"Volume: {format_xyz(result.volume)} Å/voxel ({result.volume_source})"
         if result.coordinate is not None:
             detail += f"  |  STAR: {format_xyz(result.coordinate)} Å/px ({result.coordinate_source})"
         warnings = result.warnings
-        if self.project.centered or manual_ratio is not None:
+        if self.project.centered or manual_ratio is not None or self.project.manual_binning is not None:
             warnings = tuple(w for w in warnings if "assumes 1:1" not in w)
         self.sampling_label.configure(foreground=GOLD if (self.transform_error or warnings) else DIM)
         issue = self.transform_error or (warnings[0] if warnings else "")
@@ -1492,7 +1586,7 @@ class App:
         path = self.session_path
         if ask or not path:
             path = filedialog.asksaveasfilename(parent=self.root,title="Save curation session",
-                initialdir=str(self.project.path.parent),initialfile=self.project.path.stem+".curation.json",
+                initialdir=str(self.project.path.parent),initialfile=Path(self.project.display_name).stem+".curation.json",
                 defaultextension=".curation.json",filetypes=[("Curation sessions","*.json")])
         if not path:
             return False
@@ -1625,7 +1719,7 @@ class App:
         if ask or path is None:
             p = self.project.path
             path = filedialog.asksaveasfilename(parent=self.root,title="Save curated STAR as",
-                   initialdir=p.parent,initialfile=p.stem+"_curated.star",defaultextension=".star",
+                   initialdir=p.parent,initialfile=Path(self.project.display_name).stem+"_curated.star",defaultextension=".star",
                    filetypes=[("STAR files","*.star")])
         if not path:
             return False
