@@ -236,33 +236,45 @@ class SamplingDialog(simpledialog.Dialog):
 
 
 LASSO_SCOPES = (
-    ("slice", "Current slice"),
+    ("visible", "All visible particles (default)"),
+    ("slice", "Current slice centres"),
     ("slab", "Centre slab (Slab ± setting)"),
     ("tomogram", "Whole tomogram (all depths projected)"),
 )
 
 
 class BatchDialog(simpledialog.Dialog):
-    def __init__(self,parent,species_label):
+    def __init__(self,parent,species_label,only_species=False):
         self.species_label = species_label
+        self.only_species = only_species
         super().__init__(parent,title="Batch lasso")
 
     def body(self,master):
         master.configure(bg=BG,padx=10,pady=6)
-        self.scope = tk.StringVar(value="slice")
+        self.scope = tk.StringVar(value="visible")
+        self.species_scope = tk.StringVar(value="active" if self.only_species else "all")
         self.action = tk.StringVar(value="remove")
         ttk.Label(master,text="Limit the lasso to:",style="ViewTitle.TLabel").pack(anchor="w")
         for value,text in LASSO_SCOPES:
             ttk.Radiobutton(master,text=text,variable=self.scope,value=value).pack(anchor="w",pady=2)
         ttk.Separator(master).pack(fill="x",pady=6)
+        ttk.Label(master,text="Species",style="ViewTitle.TLabel").pack(anchor="w")
+        ttk.Radiobutton(master,text="All species (including unassigned)",variable=self.species_scope,value="all").pack(anchor="w",pady=2)
+        ttk.Radiobutton(master,text=f"Active species only — {self.species_label}",
+                        variable=self.species_scope,value="active").pack(anchor="w",pady=2)
+        if self.only_species:
+            ttk.Label(master,text="Show only active is on: hidden species are excluded.",
+                      style="Dim.TLabel",wraplength=390).pack(anchor="w",pady=(4,0))
+        ttk.Separator(master).pack(fill="x",pady=6)
+        ttk.Label(master,text="Action",style="ViewTitle.TLabel").pack(anchor="w")
         ttk.Radiobutton(master,text="Remove picks",variable=self.action,value="remove").pack(anchor="w",pady=2)
         ttk.Radiobutton(master,text=f"Assign to {self.species_label}",
                         variable=self.action,value="assign").pack(anchor="w",pady=2)
-        ttk.Label(master,text="Drag around the picks, then confirm. One Undo reverses the batch.",
+        ttk.Label(master,text="Enclose ring centres, then confirm. To reassign other species, choose All species. One Undo reverses the batch.",
                   style="Dim.TLabel",wraplength=390).pack(anchor="w",pady=(8,0))
 
     def apply(self):
-        self.result = self.scope.get(),self.action.get()
+        self.result = self.scope.get(),self.action.get(),self.species_scope.get()
 
 
 class App:
@@ -1206,7 +1218,7 @@ class App:
         elif not calibrated or (self.sphere_rings.get() and sections is None):
             self.ring_note.set("Unknown sampling — slab preview; use Pixel size…")
         elif sections is not None:
-            self.ring_note.set("3D sphere · slab for lasso")
+            self.ring_note.set("3D sphere · follows slice and zoom")
         else:
             self.ring_note.set("Fixed rings · slab depth")
         try:
@@ -1605,15 +1617,16 @@ class App:
             self.status.set("Lasso canceled.")
             return
         species = self.species_id
-        response = BatchDialog(self.root,self.project.species_label(species)).result
+        response = BatchDialog(self.root,self.project.species_label(species),self.only_species.get()).result
         if not response:
             return
-        scope,action = response
+        scope,action,species_scope = response
         self.show_marks.set(True)
-        self.batch_config = (scope,action,species)
+        self.batch_config = (scope,action,species,species_scope)
         self.schedule()
         self.lasso_btn.configure(text="Cancel lasso")
-        self.batch_text.set(dict(LASSO_SCOPES)[scope])
+        species_label = "active species" if species_scope=="active" or self.only_species.get() else "all species"
+        self.batch_text.set(f"{dict(LASSO_SCOPES)[scope]} · {species_label}")
         self.status.set("Drag around the picks, then release to preview. Esc cancels.")
         self.canvas.focus_set()
 
@@ -1661,10 +1674,15 @@ class App:
             self.finish_batch_mode()
             self.status.set("Lasso not applied. Keep the view still and draw a closed area.")
             return "break"
-        scope,action,species = self.batch_config
+        scope,action,species,species_scope = self.batch_config
         ids,xyz = self.get_points()
-        if self.only_species.get():
-            mask = np.array([self.project.classes[int(i)] == self.species_id for i in ids],dtype=bool)
+        # The overlay is the source of truth for visible scope, including
+        # physical sphere intersections, origin shifts and species filtering.
+        visible_ids = {i for i,*_ in self.visible} if scope=="visible" else None
+        if species_scope=="active" or self.only_species.get():
+            mask = np.array([(species_scope!="active" or self.project.classes[int(i)]==species)
+                             and (not self.only_species.get() or self.project.classes[int(i)]==self.species_id)
+                             for i in ids],dtype=bool)
             ids,xyz = ids[mask],xyz[mask]
         try:
             depth = max(0,int(self.depth.get()))
@@ -1672,7 +1690,7 @@ class App:
             depth = 1
         selected = lasso_ids(ids,xyz,polygon,axes=PLANES[self.plane.get()],slice_index=int(self.slice_var.get()),
                             scope=scope,depth=depth,dims=self.volume.dims,offset=self.offset,scale=self.scale,
-                            viewport=(self.canvas.winfo_width(),self.canvas.winfo_height()))
+                            viewport=(self.canvas.winfo_width(),self.canvas.winfo_height()),visible_ids=visible_ids)
         if action == "assign":
             selected = [int(i) for i in selected if self.project.classes[int(i)] != species]
         if len(selected)==0:
@@ -1687,8 +1705,10 @@ class App:
         verb = "Remove" if action=="remove" else "Reassign"
         label = f" to {self.project.species_label(species)}" if action=="assign" else ""
         scope_label = dict(LASSO_SCOPES)[scope]
+        species_label = (f"Active only — {self.project.species_label(species)}" if species_scope=="active"
+                         else "All species (visible species filter applied)" if self.only_species.get() else "All species")
         accept = messagebox.askyesno("Confirm lasso edit",
-                     f"{verb} {len(selected):,} picks{label}?\nScope: {scope_label}.\nOne Undo reverses the batch.",
+                     f"{verb} {len(selected):,} picks{label}?\nScope: {scope_label}.\nSpecies: {species_label}.\nOne Undo reverses the batch.",
                      parent=self.root)
         self.finish_batch_mode()
         if accept:

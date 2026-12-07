@@ -262,6 +262,78 @@ class WorkflowTests(unittest.TestCase):
             finally:
                 root.destroy()
 
+    def test_lasso_visible_spheres_and_species_filters(self):
+        import tkinter as tk
+        from demo import write_mrc
+        from particle_curator import App
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            write_mrc(folder/"A.mrc",np.zeros((64,64,64)),voxel=(10,10,10))
+            root = tk.Tk()
+            app = App(root)
+            try:
+                self.assertTrue(app.new_star(folder/"lasso.star",folder=folder,centered=False,pixel_size=10))
+                a,b = app.project.define_species("Ribosome"),app.project.define_species("Complex")
+                app.species_id = a
+                app.refresh_species()
+                # All XY centres are inside the lasso. Two are off-slice
+                # but have sphere intersections. The last sphere is invisible.
+                ids = [app.project.add("A",[x,y,z],species=c)
+                       for x,y,z,c in [(15,15,32,a),(25,15,40,a),(15,25,43,b),
+                                       (25,25,32,0),(20,20,60,b)]]
+                app.changed()
+                app.ring_diameter_text.set("500")
+                app.depth.set("0")
+                app.set_slice(32)
+                root.update()
+                app.draw_now()
+                self.assertEqual({i for i,*_ in app.visible},set(ids[:4]))
+                def lasso(species_scope,action="remove",accept=True):
+                    with patch("particle_curator.BatchDialog",return_value=SimpleNamespace(result=("visible",action,species_scope))):
+                        app.start_batch()
+                    root.update()
+                    app.draw_now()
+                    xy=[(10,10),(30,10),(30,30),(10,30)]
+                    pts=[SimpleNamespace(x=app.offset[0]+(x+.5)*app.scale,
+                                         y=app.offset[1]+(y+.5)*app.scale) for x,y in xy]
+                    app.lasso_start(pts[0])
+                    for e in pts[1:]:
+                        app.lasso_move(e)
+                    preview=set()
+                    def confirm(*args,**kwargs):
+                        preview.update(app.batch_preview)
+                        self.assertIn("Species:",args[1])
+                        return accept
+                    with patch("particle_curator.messagebox.askyesno",side_effect=confirm):
+                        app.lasso_finish(pts[0])
+                    root.update()
+                    app.draw_now()
+                    return preview
+                self.assertEqual(lasso("active"),set(ids[:2]))
+                self.assertEqual(set(app.project.rows),set(ids[2:]))
+                app.undo()
+                self.assertEqual(set(app.project.rows),set(ids))
+                self.assertEqual(lasso("all",accept=False),set(ids[:4]))
+                self.assertEqual(set(app.project.rows),set(ids))
+                self.assertEqual(lasso("all","assign"),set(ids[2:4]))
+                self.assertEqual([app.project.classes[i] for i in ids],[a,a,a,a,b])
+                app.undo()
+                app.only_species.set(True)
+                app.filter_species()
+                self.assertEqual(lasso("all"),set(ids[:2]))
+                app.undo()
+                app.only_species.set(False)
+                app.filter_species()
+                self.assertEqual(lasso("all"),set(ids[:4]))
+                self.assertEqual(set(app.project.rows),{ids[4]})
+                app.undo()
+                self.assertEqual(set(app.project.rows),set(ids))
+                # Legacy markers at depth zero select only the central picks.
+                app.sphere_rings.set(False)
+                self.assertEqual(lasso("all"),{ids[0],ids[3]})
+            finally:
+                root.destroy()
+
     def test_scored_review_linked_lasso_session_and_export(self):
         import tkinter as tk
         from demo import generate
@@ -325,7 +397,7 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(app.active,("star","tomo_A"))
                 self.assertFalse(app.details.winfo_ismapped())
                 # The two points at z=28 and z=29 are enclosed in projection.
-                with patch("particle_curator.BatchDialog",return_value=SimpleNamespace(result=("tomogram","remove"))):
+                with patch("particle_curator.BatchDialog",return_value=SimpleNamespace(result=("tomogram","remove","all"))):
                     app.start_batch()
                 settle()
                 xy = [(85,72),(190,72),(190,140),(85,140)]
