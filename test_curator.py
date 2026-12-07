@@ -57,6 +57,26 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(occupied.read_text(),"unchanged")
         self.assertFalse((self.root/".occupied.star.manual-source.star").exists())
 
+    def test_legacy_manual_binning_and_sampling_validation(self):
+        from sampling import StarSampling
+        legacy = self.root/"legacy.star"
+        legacy.write_text("# ParticleCurator manual-picking v1 binning=4\n\ndata_particles\nloop_\n_rlnTomoName #1\n_rlnCoordinateX #2\n_rlnCoordinateY #3\n_rlnCoordinateZ #4\n")
+        p = StarProject(legacy)
+        self.assertEqual(p.manual_binning,4)
+        self.assertFalse(p.has_manual_sampling)
+        for value in (0,-1,float("nan"),float("inf")):
+            dest = self.root/"invalid.star"
+            with self.assertRaises(ValueError):
+                StarProject.create_manual(dest,pixel_size=value)
+            self.assertFalse(dest.exists())
+        p = StarProject.create_manual(self.root/"species.star",pixel_size=2.3456789)
+        p.add("A",[2,3,4])
+        target = self.root/"species"
+        target.mkdir()
+        saved = StarProject(p.export_species(target)[0])
+        result = StarSampling(saved.text).resolve("A",[8]*3,saved.optics_for("A"))
+        np.testing.assert_allclose(result.coordinate,[2.3456789]*3,rtol=1e-12)
+
     def test_round_trip_across_tomograms(self):
         path = generate(self.root)
         p = StarProject(path)

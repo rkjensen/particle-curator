@@ -74,6 +74,52 @@ class WorkflowTests(unittest.TestCase):
             finally:
                 root.destroy()
 
+    def test_manual_sampling_uses_active_header_and_mixed_volume_grids(self):
+        import tkinter as tk
+        from demo import write_mrc
+        from model import StarProject
+        from particle_curator import App, default_manual_pixel_size
+        from sampling import StarSampling
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            write_mrc(folder/"A.mrc",np.zeros((16,24,32)),voxel=(8,8,8))
+            write_mrc(folder/"B.mrc",np.zeros((16,24,32)),voxel=(4,4,4))
+            root = tk.Tk()
+            app = App(root)
+            try:
+                app.open_folder(folder)
+                app.activate(("file",folder/"B.mrc"))
+                self.assertEqual(default_manual_pixel_size(app.volume),4)
+                def choose(parent,volume=None,**kwargs):
+                    self.assertEqual(volume.path,folder/"B.mrc")
+                    self.assertEqual(default_manual_pixel_size(volume),4)
+                    return SimpleNamespace(result=(False,default_manual_pixel_size(volume)))
+                output = folder/"mixed.star"
+                with patch("particle_curator.NewStarDialog",side_effect=choose):
+                    self.assertTrue(app.new_star(output))
+                root.update()
+                self.assertEqual(app.active,("star","B"))
+                np.testing.assert_allclose(app.transform.factor,[1]*3)
+                for name,factor in (("A",2),("B",1)):
+                    app.activate(("star",name))
+                    np.testing.assert_allclose(app.transform.factor,[factor]*3)
+                    app.project.add(name,app.transform.stored([3,5,7]))
+                self.assertTrue(app.save())
+                p = StarProject(output)
+                np.testing.assert_allclose(list(p.xyz.values()),[[6,10,14],[3,5,7]])
+                for name,voxel in (("A",8),("B",4)):
+                    result = StarSampling(p.text).resolve(name,[voxel]*3,p.optics_for(name))
+                    np.testing.assert_allclose(result.coordinate,[4]*3)
+                    np.testing.assert_allclose(result.factor,[voxel/4]*3)
+                self.assertEqual(default_manual_pixel_size(SimpleNamespace(voxel=[8,8,9])),None)
+                self.assertEqual(default_manual_pixel_size(SimpleNamespace(voxel=[np.nan]*3)),None)
+                self.assertTrue(app.open_star(output))
+                app.activate(("star","A"))
+                np.testing.assert_allclose(app.transform.factor,[2]*3)
+                np.testing.assert_allclose(app.transform.display(p.xyz[0]),[3,5,7])
+            finally:
+                root.destroy()
+
     def test_scored_review_linked_lasso_session_and_export(self):
         import tkinter as tk
         from demo import generate
