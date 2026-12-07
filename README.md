@@ -151,6 +151,23 @@ Use **Mark tomogram reviewed** in the sidebar to check off a tomogram
 independently of individual marks. Review marks and checkmarks are saved in
 curation sessions, not in the exported STAR.
 
+### Species browser
+
+The left sidebar contains a persistent species list with coloured swatches,
+a visibility column, particle counts in the current tomogram (Here) and
+the entire project (All). Select a row or use F1–F9 (Unassigned first, then
+class IDs in order) to change the active picking/assignment target.
+Click On/Off in the Show column to toggle a single species; Show all resets
+visibility and Show only active provides solo mode. Selecting a hidden
+species reveals it. Rename and Colour customize the active named species;
+the diameter field directly below the list applies only to the active species.
+The viewer's active-species selector remains available for quick switching,
+and Gallery opens the active species cutouts. Hidden species are protected
+from ordinary click and lasso edits in every scope. The review queue may
+explicitly reveal a particle when jumping to it. Visibility, colours and
+diameters persist in curation sessions, not STAR metadata. Unassigned picks
+retain cyan/magenta distinction; selected picks retain yellow highlighting.
+
 ### Particle gallery
 
 Click **Gallery** beside the active species. A separate window shows cutouts

@@ -1,11 +1,11 @@
 """Particle Curator desktop application. Run: python particle_curator.py"""
-from collections import OrderedDict
+from collections import OrderedDict, Counter
 from dataclasses import replace
 from pathlib import Path
 import argparse
 import math
 import tkinter as tk
-from tkinter import filedialog, font, messagebox, simpledialog, ttk
+from tkinter import colorchooser, filedialog, font, messagebox, simpledialog, ttk
 
 import numpy as np
 from PIL import Image, ImageTk
@@ -274,6 +274,13 @@ class App:
         self.species_id = 0
         self.species_choice = tk.StringVar(value="Unassigned")
         self.only_species = tk.BooleanVar(value=False)
+        self.hidden_species = set()
+        self.species_colors = {}
+        self.species_counts_key = None
+        self.species_totals = Counter()
+        self.species_local = Counter()
+        self.species_icons = {}
+        self.active_species_text = tk.StringVar(value="Unassigned")
         self.sampling_note = tk.StringVar(value="")
         self.entries = {}
         self.overrides = {}
@@ -451,6 +458,47 @@ class App:
         self.tree.bind("<<TreeviewSelect>>",self.select_entry)
         self.tree.tag_configure("missing",foreground=GOLD)
         self.tree.tag_configure("new",foreground=DIM)
+        # Native species browser, separate from the tomogram selection.
+        species_panel = ttk.Frame(side,style="Card.TFrame")
+        species_panel.pack(fill="x",before=listbox,side="bottom",pady=(5,0))
+        ttk.Separator(species_panel).pack(fill="x",pady=(5,6))
+        species_head = ttk.Frame(species_panel,style="Card.TFrame")
+        species_head.pack(fill="x")
+        ttk.Label(species_head,text="SPECIES",style="CardEyebrow.TLabel").pack(side="left")
+        ttk.Button(species_head,text="+ New",style="Small.TButton",command=self.new_species).pack(side="right")
+        species_list = ttk.Frame(species_panel,style="Card.TFrame")
+        species_list.pack(fill="x",pady=(5,3))
+        self.species_tree = ttk.Treeview(species_list,columns=("show","here","total"),selectmode="browse",height=4)
+        self.species_tree.heading("#0",text="Name",anchor="w")
+        self.species_tree.heading("show",text="Show")
+        self.species_tree.heading("here",text="Here")
+        self.species_tree.heading("total",text="All")
+        self.species_tree.column("#0",width=102,minwidth=60,stretch=True)
+        for col,width in (("show",39),("here",43),("total",49)):
+            self.species_tree.column(col,width=width,minwidth=width,anchor="e" if col!="show" else "center",stretch=False)
+        species_scroll = ttk.Scrollbar(species_list,orient="vertical",command=self.species_tree.yview)
+        self.species_tree.configure(yscrollcommand=species_scroll.set)
+        species_scroll.pack(side="right",fill="y")
+        self.species_tree.pack(side="left",fill="x",expand=True)
+        self.species_tree.bind("<<TreeviewSelect>>",self.select_species_row)
+        self.species_tree.bind("<Button-1>",self.species_row_click,add="+")
+        self.species_tree.bind("<space>",self.species_row_space)
+        self.species_tree.bind("<Double-1>",self.species_row_double)
+        actions = ttk.Frame(species_panel,style="Card.TFrame")
+        actions.pack(fill="x",pady=(1,3))
+        self.species_rename_btn = ttk.Button(actions,text="Rename",style="Small.TButton",command=lambda:self.new_species(True))
+        self.species_rename_btn.pack(side="left")
+        self.species_color_btn = ttk.Button(actions,text="Colour",style="Small.TButton",command=self.choose_species_color)
+        self.species_color_btn.pack(side="left",padx=3)
+        ttk.Button(actions,text="Show all",style="Small.TButton",command=self.show_all_species).pack(side="right")
+        ttk.Checkbutton(species_panel,text="Show only active",variable=self.only_species,
+                        command=self.filter_species).pack(anchor="w",pady=(0,3))
+        size_row = ttk.Frame(species_panel,style="Card.TFrame")
+        size_row.pack(fill="x")
+        ttk.Label(size_row,text="Diameter (Å)",style="CardDim.TLabel").pack(side="left")
+        self.ring_entry = ttk.Spinbox(size_row,from_=1,to=MAX_RING_DIAMETER_A,increment=10,
+                                     width=8,textvariable=self.ring_diameter_text)
+        self.ring_entry.pack(side="right")
         project_panel = ttk.Frame(side,style="Card.TFrame")
         # Give the search and matching controls priority when the window is short.
         project_panel.pack(fill="x",before=listbox,side="bottom")
@@ -492,11 +540,8 @@ class App:
                                        values=("Unassigned",),width=16,state="readonly")
         self.species_box.pack(side="left",padx=5)
         self.species_box.bind("<<ComboboxSelected>>",self.select_species)
-        ttk.Button(species_bar,text="New...",style="Small.TButton",command=self.new_species).pack(side="left",padx=2)
-        ttk.Button(species_bar,text="Rename...",style="Small.TButton",command=lambda:self.new_species(True)).pack(side="left",padx=2)
         ttk.Button(species_bar,text="Gallery",style="Small.TButton",command=self.open_gallery).pack(side="left",padx=2)
-        ttk.Checkbutton(species_bar,text="Show only active",variable=self.only_species,
-                        command=self.filter_species).pack(side="left",padx=(8,0))
+        ttk.Label(species_bar,textvariable=self.active_species_text,style="CardDim.TLabel").pack(side="left",padx=(6,0))
         self.origin_toggle = ttk.Checkbutton(species_bar,text="Apply shifts",variable=self.apply_origins,
                                              command=self.toggle_origins)
         self.origin_toggle.pack(side="right",padx=(4,0))
@@ -572,11 +617,7 @@ class App:
         settings.pack(fill="x",side="bottom",before=nav)
         ring_controls = ttk.Frame(settings,style="Card.TFrame")
         ring_controls.pack(fill="x",pady=(0,4))
-        ttk.Label(ring_controls,text="Active species diameter (Å)",style="CardDim.TLabel").pack(side="left",padx=(0,5))
-        self.ring_entry = ttk.Spinbox(ring_controls,from_=1,to=MAX_RING_DIAMETER_A,increment=10,
-                                     width=8,textvariable=self.ring_diameter_text)
-        self.ring_entry.pack(side="left")
-        ttk.Checkbutton(ring_controls,text="Sphere sections",variable=self.sphere_rings).pack(side="left",padx=(8,0))
+        ttk.Checkbutton(ring_controls,text="Sphere sections",variable=self.sphere_rings).pack(side="left")
         ttk.Label(ring_controls,textvariable=self.ring_note,style="CardDim.TLabel").pack(side="left",padx=(8,0))
         settings_row = ttk.Frame(settings,style="Card.TFrame")
         settings_row.pack(fill="x")
@@ -603,6 +644,7 @@ class App:
         ttk.Label(foot,text="Scroll: slice  /  Ctrl+scroll: zoom  /  Shift+drag: pan",
                   style="Dim.TLabel").pack(side="right",padx=(10,0))
         ttk.Label(foot,textvariable=self.status,style="Dim.TLabel").pack(side="left",fill="x",expand=True)
+        self.refresh_species()
         self.summary()
 
     def confirm_discard(self):
@@ -625,6 +667,9 @@ class App:
             self.gallery.close()
         self.default_species_diameter_A = DEFAULT_RING_DIAMETER_A
         self.species_diameters.clear()
+        self.hidden_species.clear()
+        self.species_colors.clear()
+        self.species_counts_key = None
         self.diameter_species = None
         self.project,self.star_sampling = project,sampling
         self.origin_model = OriginShifts(project,sampling)
@@ -880,6 +925,7 @@ class App:
                     self.set_transform()
             else:
                 self.coord.set("No matched volume. Choose Match volume to link the correct reconstruction.")
+        self.refresh_species()
         self.summary()
         self.refresh_review_summary()
         self.schedule()
@@ -1007,6 +1053,12 @@ class App:
         else:
             self.origin_label.pack_forget()
 
+    def species_color(self,c):
+        return self.species_colors.get(c,SPECIES_COLORS[(c-1)%len(SPECIES_COLORS)] if c else PICK_EXISTING)
+
+    def species_visible(self,c):
+        return c not in self.hidden_species and (not self.only_species.get() or c==self.species_id)
+
     def refresh_species(self):
         species = self.project.species if self.project else {}
         self.species_menu = [0,*sorted(species)]
@@ -1017,25 +1069,117 @@ class App:
         self.species_box.current(self.species_menu.index(self.species_id))
         self.update_species_dot()
         self.sync_species_diameter()
+        self.refresh_species_panel()
+
+    def refresh_species_panel(self):
+        p=self.project
+        name=self.entries.get(self.active,(None,None))[0]
+        key=(id(p),p.mark if p else None,name)
+        if key!=self.species_counts_key:
+            # Cache global and local counts across scrolling, visibility and
+            # active-species switches; recompute only after edits/volume change.
+            self.species_totals=Counter(p.classes.values()) if p else Counter()
+            self.species_local=Counter(p.classes[i] for i in p.groups.get(name,())) if p else Counter()
+            self.species_counts_key=key
+        tree=self.species_tree
+        ids=[str(c) for c in self.species_menu] if p else []
+        if list(tree.get_children())!=ids:
+            tree.delete(*tree.get_children())
+            for iid in ids:tree.insert("","end",iid=iid)
+        for iid in ids:
+            c=int(iid);color=self.species_color(c)
+            if color not in self.species_icons:
+                icon=tk.PhotoImage(master=self.root,width=12,height=12)
+                icon.put(color,to=(2,2,10,10))
+                self.species_icons[color]=icon
+            tree.item(iid,text=p.species_label(c),image=self.species_icons[color],
+                      values=("On" if self.species_visible(c) else "Off",
+                              f"{self.species_local[c]:,}",f"{self.species_totals[c]:,}"))
+        if p:
+            iid=str(self.species_id)
+            if tree.selection()!=(iid,):
+                tree.selection_set(iid)
+                tree.see(iid)
+            self.active_species_text.set(f"{self.species_local[self.species_id]:,} here · {self.species_totals[self.species_id]:,} total")
+        else:self.active_species_text.set("No project")
+        state=["!disabled"] if p and self.species_id else ["disabled"]
+        self.species_rename_btn.state(state)
+        self.species_color_btn.state(state)
 
     def update_species_dot(self):
-        c = self.species_id
-        self.species_icon.itemconfigure(self.species_dot,fill=SPECIES_COLORS[(c-1)%len(SPECIES_COLORS)] if c else PICK_EXISTING)
+        self.species_icon.itemconfigure(self.species_dot,fill=self.species_color(self.species_id))
+
+    def activate_species(self,c):
+        if not self.project or c not in self.species_menu:
+            return
+        self.species_id=c
+        # Selecting a layer makes it the visible target for future picks.
+        self.hidden_species.discard(c)
+        self.refresh_species()
+        self.filter_species()
+        self.canvas.focus_set()
 
     def select_species(self,event=None):
         index = self.species_box.current()
-        if index >= 0:
-            self.species_id = self.species_menu[index]
-            self.update_species_dot()
-            self.sync_species_diameter()
-            self.filter_species()
+        if index>=0:self.activate_species(self.species_menu[index])
+
+    def select_species_row(self,event=None):
+        selected=self.species_tree.selection()
+        if selected and int(selected[0])!=self.species_id:
+            self.activate_species(int(selected[0]))
+
+    def species_row_click(self,event):
+        tree=self.species_tree
+        iid=tree.identify_row(event.y)
+        if iid and tree.identify_column(event.x)=="#1":
+            self.toggle_species_visibility(int(iid))
+            return "break"
+
+    def species_row_space(self,event):
+        selected=self.species_tree.selection()
+        if selected:self.toggle_species_visibility(int(selected[0]))
+        return "break"
+
+    def species_row_double(self,event):
+        if self.species_tree.identify_column(event.x)=="#0":
+            iid=self.species_tree.identify_row(event.y)
+            if iid and int(iid)!=0:
+                self.activate_species(int(iid))
+                self.new_species(True)
+                return "break"
+
+    def toggle_species_visibility(self,c):
+        if not self.project or c not in self.species_menu:
+            return
+        # An explicit layer toggle exits solo mode and changes only that layer.
+        was_visible=self.species_visible(c)
+        self.only_species.set(False)
+        if was_visible:self.hidden_species.add(c)
+        else:self.hidden_species.discard(c)
+        self.filter_species()
+
+    def show_all_species(self):
+        self.hidden_species.clear()
+        self.only_species.set(False)
+        self.filter_species()
+
+    def choose_species_color(self):
+        if not self.project or not self.species_id:return
+        c=self.species_id
+        _,color=colorchooser.askcolor(color=self.species_color(c),parent=self.root,title="Species colour")
+        if color:
+            self.species_colors[c]=color.lower()
+            self.refresh_species()
+            self.session_change()
+            self.schedule()
 
     def filter_species(self):
         if self.batch_config is not None:
             self.lasso_options_changed()
         self.session_change()
-        if self.only_species.get():
+        if self.selected is not None and self.project and not self.species_visible(self.project.classes.get(self.selected,0)):
             self.selected = None
+        self.refresh_species_panel()
         self.schedule()
 
     def new_species(self,rename=False):
@@ -1058,6 +1202,8 @@ class App:
             return
         if not rename:
             self.species_diameters.pop(self.species_id,None)
+            self.species_colors.pop(self.species_id,None)
+            self.hidden_species.discard(self.species_id)
         self.changed()
         self.status.set(f"Active species: {self.project.species_label(self.species_id)}")
 
@@ -1345,12 +1491,11 @@ class App:
             else:
                 rxs,rys = 6*factors,6*factors
             onscreen = (px>-rxs-4)&(px<w+rxs+4)&(py>-rys-4)&(py<h+rys+4)
-            selected_species = self.species_id if self.only_species.get() else None
             for i,x,y,dz,prx,pry in zip(ids[indices[onscreen]],px[onscreen],py[onscreen],
                                   distances[indices[onscreen]],rxs[onscreen],rys[onscreen]):
                 i = int(i)
                 c = self.project.classes[i]
-                if selected_species is not None and c != selected_species:
+                if not self.species_visible(c):
                     continue
                 self.visible.append((i,x,y,dz))
                 active = i == self.selected or i in self.batch_preview
@@ -1461,6 +1606,9 @@ class App:
         if not self.project:
             self.status.set("Load a particle STAR before adding picks.")
             return
+        if not self.species_visible(self.species_id):
+            self.status.set("Active species is hidden. Show it before adding picks.")
+            return
         if not self.transform:
             self.status.set(self.transform_error or "Check coordinate settings first.")
             return
@@ -1508,6 +1656,8 @@ class App:
             return
         if self.project.by_id.get(i) != self.entries[self.active][0]:
             return
+        if not self.species_visible(self.project.classes[i]):
+            return
         self.project.remove(i)
         self.selected = None
         self.status.set("Removed pick. Ctrl+Z to undo.")
@@ -1517,6 +1667,9 @@ class App:
         if i is None or not self.project or self.active is None or not self.transform:
             return
         if self.project.by_id.get(i) != self.entries[self.active][0]:
+            return
+        if not self.species_visible(self.project.classes[i]) or not self.species_visible(self.species_id):
+            self.status.set("Show the source and target species before assigning.")
             return
         self.project.assign(i,self.species_id)
         self.selected = i
@@ -1665,6 +1818,8 @@ class App:
         self.review_queue.current = i
         if self.only_species.get() and self.project.classes[i] != self.species_id:
             self.only_species.set(False)
+        self.hidden_species.discard(self.project.classes[i])
+        self.refresh_species_panel()
         self.show_marks.set(True)
         self.cross = np.clip(pt,0,self.volume.dims-1).copy()
         normal = PLANES[self.plane.get()][2]
@@ -1725,7 +1880,7 @@ class App:
 
     def particle_color(self,i,active=False):
         c = self.project.classes[i]
-        return (PICK_SELECTED if active else SPECIES_COLORS[(c-1)%len(SPECIES_COLORS)] if c
+        return (PICK_SELECTED if active else self.species_color(c) if c
                 else PICK_ADDED if i in self.project.add_ids else PICK_EXISTING)
 
     def tool_mode_changed(self,*_):
@@ -1762,11 +1917,13 @@ class App:
             self.batch_text.set("")
             return
         _,action,species,species_scope = self.batch_config
-        if action=="assign" and (species_scope=="active" or self.only_species.get()):
+        if action=="assign" and not self.species_visible(species):
+            self.batch_text.set("Show the active species before assigning.")
+        elif action=="assign" and (species_scope=="active" or self.only_species.get()):
             self.batch_text.set("To assign other species, show all and choose All species.")
         elif action=="assign":
             self.batch_text.set(f"Target: {self.project.species_label(species)} · draw lasso")
-        elif self.only_species.get():
+        elif self.only_species.get() or self.hidden_species:
             self.batch_text.set("Draw lasso · hidden species protected")
         else:
             self.batch_text.set("Draw lasso · Enter applies · Esc cancels")
@@ -1829,7 +1986,7 @@ class App:
     def scene_key(self):
         return (id(self.project),self.active,self.plane.get(),int(self.slice_var.get()),self.zoom,self.pan,
                 self.offset,self.scale,self.canvas.winfo_width(),self.canvas.winfo_height(),
-                self.only_species.get(),self.species_id,self.apply_origins.get(),id(self.transform),
+                self.only_species.get(),self.species_id,tuple(sorted(self.hidden_species)),self.apply_origins.get(),id(self.transform),
                 self.depth.get(),self.show_marks.get(),self.sphere_rings.get(),self.default_species_diameter_A,
                 tuple(sorted(self.species_diameters.items())),
                 self.batch_config,self.project.mark if self.project else 0)
@@ -1868,8 +2025,8 @@ class App:
         def eligible(i):
             c = self.project.classes[int(i)]
             return ((species_scope!="active" or c==species)
-                    and (not self.only_species.get() or c==self.species_id)
-                    and (action!="assign" or c!=species))
+                    and self.species_visible(c)
+                    and (action!="assign" or (c!=species and self.species_visible(species))))
         viewport=(self.canvas.winfo_width(),self.canvas.winfo_height())
         if scope=="visible":
             # Use already rendered screen coordinates, not every particle in
@@ -1952,6 +2109,8 @@ class App:
             active = list(self.active) if self.active[0]=="star" else ["file",relative(self.active[1])]
         return {"views":views,"mappings":mappings,"active":active,"selected":self.selected,
                 "species":self.species_id,"only_species":self.only_species.get(),
+                "hidden_species":sorted(c for c in self.hidden_species if c==0 or c in self.project.species),
+                "species_colors":{str(c):v for c,v in self.species_colors.items() if c in self.project.species},
                 "review_ui":self.review_panel.settings(),"review_panel":self.review_enabled.get(),
                 "reviewed_tomograms":sorted(self.reviewed_tomos),"linked_views":self.detail_enabled.get(),
                 "linked_thickness":self.details.thickness.get(),"apply_origins":self.apply_origins.get(),
@@ -2058,6 +2217,12 @@ class App:
         self.species_id = species if type(species) is int and species in self.project.species else 0
         self.refresh_species()
         self.only_species.set(d.get("only_species") is True)
+        hidden=d.get("hidden_species",[])
+        self.hidden_species={c for c in hidden if type(c) is int and c in self.species_menu} if isinstance(hidden,list) else set()
+        self.species_colors={c:color for c in self.project.species
+                             if isinstance((color:=mapping("species_colors").get(str(c))),str)
+                             and len(color)==7 and color[0]=="#" and all(ch in "0123456789abcdefABCDEF" for ch in color[1:] )}
+        self.refresh_species()
         self.review_panel.restore(mapping("review_ui"))
         self.review_enabled.set(d.get("review_panel") is True)
         self.toggle_review_panel()
@@ -2133,6 +2298,10 @@ class App:
                 or event.state & 4):
             return
         k = event.keysym.lower()
+        if k in {"f1","f2","f3","f4","f5","f6","f7","f8","f9"}:
+            index=int(k[1:])-1
+            if index<len(self.species_menu):self.activate_species(self.species_menu[index])
+            return "break"
         if self.batch_config is not None:
             if k=="escape":
                 if self.batch_preview or self.lasso is not None:
