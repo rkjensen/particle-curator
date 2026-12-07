@@ -5,7 +5,7 @@ import unittest
 
 import numpy as np
 
-from batch import lasso_ids
+from batch import lasso_ids, screen_lasso_ids
 from model import StarProject
 
 
@@ -40,6 +40,28 @@ class LassoTests(unittest.TestCase):
         self.assertEqual(self.select(scope="visible",visible_ids={2,32,37}),[2])
         with self.assertRaises(ValueError):
             self.select(scope="visible")
+
+    def test_screen_path_matches_visible_scope_and_benchmark(self):
+        from time import perf_counter
+        rng=np.random.default_rng(42)
+        n=100000
+        xyz=rng.uniform(0,999,(n,3))
+        ids=np.arange(n)
+        visible=(abs(xyz[:,2]-500)<10)
+        chosen=ids[visible]
+        xy=xyz[visible,:2]+.5
+        polygon=[(100,100),(800,100),(850,750),(100,800)]
+        kw=dict(axes=(0,1,2),slice_index=500,scope="visible",depth=1,
+                dims=(1000,1000,1000),offset=(0,0),scale=1,viewport=(1000,1000),
+                visible_ids=set(chosen))
+        t=perf_counter()
+        for _ in range(5):full=lasso_ids(ids,xyz,polygon,**kw)
+        full_ms=(perf_counter()-t)*200
+        t=perf_counter()
+        for _ in range(5):fast=screen_lasso_ids(chosen,xy,polygon,(1000,1000))
+        fast_ms=(perf_counter()-t)*200
+        np.testing.assert_array_equal(full,fast)
+        print(f"LASSO BENCHMARK n={n} visible={len(chosen)} selected={len(fast)} full_ms={full_ms:.3f} screen_ms={fast_ms:.3f}",flush=True)
 
     def test_canvas_transform_and_other_plane(self):
         # XZ at Y==2 : XZ(2,2) and XZ(3,2.45). Canvas X uses a different origin.

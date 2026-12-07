@@ -17,7 +17,6 @@ def lasso_ids(ids, xyz, polygon, *, axes, slice_index, scope, depth, dims,
     """
     ids = np.asarray(ids)
     xyz = np.asarray(xyz, dtype=float)
-    points = np.asarray(polygon, dtype=float)
     dims = np.asarray(dims, dtype=float)
     a, b, normal = axes
     if tuple(sorted((a, b, normal))) != (0, 1, 2):
@@ -37,6 +36,37 @@ def lasso_ids(ids, xyz, polygon, *, axes, slice_index, scope, depth, dims,
     view = (width, height, ox, oy, scale)
     if not np.isfinite(view).all() or min(width, height, scale) <= 0:
         raise ValueError("Lasso requires a finite, non-empty canvas projection.")
+    eligible = np.all((xyz >= -.5) & (xyz < dims-.5), axis=1)
+    if scope == "visible":
+        eligible &= np.fromiter((i in visible_ids for i in ids),dtype=bool,count=len(ids))
+    elif scope != "tomogram":
+        if not np.isfinite(slice_index):
+            raise ValueError("Slice index must be finite.")
+        extent = 0.50001
+        if scope == "slab":
+            if not np.isfinite(depth) or depth < 0:
+                raise ValueError("Slab depth must be non-negative and finite.")
+            extent += depth
+        eligible &= np.abs(xyz[:, normal] - slice_index) <= extent
+
+    ix = np.flatnonzero(eligible)
+    x = ox + (xyz[ix, a] + .5) * scale
+    y = oy + (xyz[ix, b] + .5) * scale
+    return screen_lasso_ids(ids[ix],np.column_stack([x,y]),polygon,viewport)
+
+
+def screen_lasso_ids(ids,xy,polygon,viewport):
+    """Select projected centres already available from the rendered overlay."""
+    ids=np.asarray(ids)
+    xy=np.asarray(xy,dtype=float)
+    points=np.asarray(polygon,dtype=float)
+    width,height=viewport
+    if not np.isfinite([width,height]).all() or min(width,height)<=0:
+        raise ValueError("Lasso requires a finite, non-empty canvas projection.")
+    if ids.ndim==1 and not len(ids) and not xy.size:
+        xy=xy.reshape(0,2)
+    if ids.ndim!=1 or xy.shape!=(len(ids),2):
+        raise ValueError("Pass one particle ID per XY coordinate.")
     if points.size == 0:
         return ids[:0]
     if points.ndim != 2 or points.shape[1] != 2 or not np.isfinite(points).all():
@@ -54,22 +84,8 @@ def lasso_ids(ids, xyz, polygon, *, axes, slice_index, scope, depth, dims,
     if np.all(np.abs(twice_area) <= epsilon*np.hypot(*farthest)):
         return ids[:0]
 
-    eligible = np.all((xyz >= -.5) & (xyz < dims-.5), axis=1)
-    if scope == "visible":
-        eligible &= np.fromiter((i in visible_ids for i in ids),dtype=bool,count=len(ids))
-    elif scope != "tomogram":
-        if not np.isfinite(slice_index):
-            raise ValueError("Slice index must be finite.")
-        extent = 0.50001
-        if scope == "slab":
-            if not np.isfinite(depth) or depth < 0:
-                raise ValueError("Slab depth must be non-negative and finite.")
-            extent += depth
-        eligible &= np.abs(xyz[:, normal] - slice_index) <= extent
-
-    ix = np.flatnonzero(eligible)
-    x = ox + (xyz[ix, a] + .5) * scale
-    y = oy + (xyz[ix, b] + .5) * scale
+    ix=np.arange(len(ids))
+    x,y=xy.T
     visible = ((x >= 0) & (x < width) & (y >= 0) & (y < height)
                & (x >= lo[0]-epsilon) & (x <= hi[0]+epsilon)
                & (y >= lo[1]-epsilon) & (y <= hi[1]+epsilon))

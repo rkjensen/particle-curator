@@ -142,20 +142,28 @@ curation sessions, not in the exported STAR.
 
 ### Batch lasso
 
-Click **Lasso** (or press **L**). The default **All visible particles**
-selects any rendered particle whose projected centre is inside the lasso,
+Click **Lasso** (or press **L**) to open the inline toolbar and start drawing
+immediately. The default **Visible particles** selects any rendered particle
+whose projected centre is inside the lasso,
 including spherical cross-sections on neighbouring slices. Hidden or
 out-of-slice particles are not selected. Optional scopes **Current slice
 centres**, **Centre slab** (Slab ± setting), and **Whole tomogram** retain
 centre-based selection; whole-tomogram mode projects all depths, even
 particles not visible in the overlay.
 
-Choose **All species** (including unassigned) or **Active species only**,
-then **Remove** or **Assign to active species**. The **Show only active**
-display filter still protects hidden species in every scope: turn it off
-to work across all species. For reassignment of other species, select All
-species. Draw around particle centres and confirm the preview count and
-scope. Press **Esc** to cancel. A whole lasso action is one Undo/Redo step.
+Choose **All species** (including unassigned) or **Active species**, then
+**Remove** or **Assign to active** in the toolbar. **Show only active** still
+protects hidden species in every scope: turn it off and choose All species
+to reassign other species. Draw around particle centres; release to see the
+highlighted preview and count, then press **Enter** or the count-labelled
+action button to apply. **Clear** or **Esc** discards the preview. Draw again
+without reopening settings; **L** or Esc with no preview exits. One Undo
+reverses each applied batch. Changing the view, scope, action or species
+invalidates a pending preview; a volume switch exits the tool. The scope,
+species filter and action are remembered in curation sessions, but pending
+previews are never saved. The visible scope uses rendered screen coordinates
+rather than rescanning the tomogram, and recolors only changed ring items
+for the preview.
 
 ### Resumable sessions
 

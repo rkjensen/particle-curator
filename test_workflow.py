@@ -289,8 +289,12 @@ class WorkflowTests(unittest.TestCase):
                 app.draw_now()
                 self.assertEqual({i for i,*_ in app.visible},set(ids[:4]))
                 def lasso(species_scope,action="remove",accept=True):
-                    with patch("particle_curator.BatchDialog",return_value=SimpleNamespace(result=("visible",action,species_scope))):
+                    from particle_curator import LASSO_SPECIES,LASSO_ACTIONS
+                    app.lasso_species.set(dict(LASSO_SPECIES)[species_scope])
+                    app.lasso_action.set(dict(LASSO_ACTIONS)[action])
+                    if app.batch_config is None:
                         app.start_batch()
+                    app.lasso_options_changed()
                     root.update()
                     app.draw_now()
                     xy=[(10,10),(30,10),(30,30),(10,30)]
@@ -299,15 +303,26 @@ class WorkflowTests(unittest.TestCase):
                     app.lasso_start(pts[0])
                     for e in pts[1:]:
                         app.lasso_move(e)
-                    preview=set()
-                    def confirm(*args,**kwargs):
-                        preview.update(app.batch_preview)
-                        self.assertIn("Species:",args[1])
-                        return accept
-                    with patch("particle_curator.messagebox.askyesno",side_effect=confirm):
+                    photo=app.photo
+                    before=dict(app.project.rows)
+                    # No modal prompt, no full-coordinate scan for visible
+                    # scope, and no new tomogram image on preview.
+                    with patch("particle_curator.messagebox.askyesno",side_effect=AssertionError("modal prompt")), \
+                         patch("particle_curator.lasso_ids",side_effect=AssertionError("full-volume lasso")), \
+                         patch.object(app,"draw_image",side_effect=AssertionError("image reload")):
                         app.lasso_finish(pts[0])
+                    preview=set(app.batch_preview)
+                    self.assertEqual(app.project.rows,before)
+                    self.assertIs(app.photo,photo)
+                    self.assertFalse(app.lasso_apply_btn.instate(["disabled"]))
+                    if accept:
+                        app.apply_batch()
+                    else:
+                        app.cancel_batch_preview()
                     root.update()
                     app.draw_now()
+                    self.assertIsNotNone(app.batch_config) # repeated use
+                    self.assertFalse(app.batch_preview)
                     return preview
                 self.assertEqual(lasso("active"),set(ids[:2]))
                 self.assertEqual(set(app.project.rows),set(ids[2:]))
@@ -333,6 +348,63 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(lasso("all"),{ids[0],ids[3]})
             finally:
                 root.destroy()
+
+    def test_inline_lasso_stale_preview_and_shortcuts(self):
+        import tkinter as tk
+        from demo import write_mrc
+        from particle_curator import App,PICK_SELECTED
+        with tempfile.TemporaryDirectory() as td:
+            folder=Path(td)
+            write_mrc(folder/"A.mrc",np.zeros((48,48,48)),voxel=(10,10,10))
+            root=tk.Tk()
+            app=App(root)
+            try:
+                self.assertTrue(app.new_star(folder/"inline.star",folder=folder,centered=False,pixel_size=10))
+                i=app.project.add("A",[24,24,24])
+                app.changed()
+                app.set_slice(24)
+                root.update()
+                app.start_batch()
+                root.update()
+                app.draw_now()
+                self.assertTrue(app.lasso_bar.winfo_ismapped())
+                def preview():
+                    pts=[SimpleNamespace(x=app.offset[0]+(x+.5)*app.scale,y=app.offset[1]+(y+.5)*app.scale)
+                         for x,y in [(19,19),(29,19),(29,29),(19,29)]]
+                    app.lasso_start(pts[0])
+                    for p in pts[1:]:app.lasso_move(p)
+                    app.lasso_finish(pts[0])
+                    self.assertEqual(app.batch_preview,{i})
+                    self.assertEqual(app.canvas.itemcget(app.ring_items[i][1],"outline"),PICK_SELECTED)
+                preview()
+                app.set_slice(25)
+                app.draw_now()
+                self.assertFalse(app.batch_preview)
+                app.apply_batch()
+                self.assertIn(i,app.project.rows)
+                preview()
+                app.lasso_action.set("Assign to active")
+                app.lasso_options_changed()
+                self.assertFalse(app.batch_preview)
+                app.apply_batch()
+                self.assertIn(i,app.project.rows)
+                app.lasso_action.set("Remove")
+                app.lasso_options_changed()
+                preview()
+                app.keys(SimpleNamespace(widget=app.canvas,state=0,keysym="Escape"))
+                self.assertFalse(app.batch_preview)
+                self.assertIsNotNone(app.batch_config)
+                preview()
+                app.keys(SimpleNamespace(widget=app.canvas,state=0,keysym="Return"))
+                self.assertNotIn(i,app.project.rows)
+                self.assertIsNotNone(app.batch_config)
+                app.undo()
+                app.draw_now()
+                self.assertIn(i,app.project.rows)
+                app.keys(SimpleNamespace(widget=app.canvas,state=0,keysym="Escape"))
+                self.assertIsNone(app.batch_config)
+                self.assertFalse(app.lasso_bar.winfo_ismapped())
+            finally:root.destroy()
 
     def test_scored_review_linked_lasso_session_and_export(self):
         import tkinter as tk
@@ -397,8 +469,8 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(app.active,("star","tomo_A"))
                 self.assertFalse(app.details.winfo_ismapped())
                 # The two points at z=28 and z=29 are enclosed in projection.
-                with patch("particle_curator.BatchDialog",return_value=SimpleNamespace(result=("tomogram","remove","all"))):
-                    app.start_batch()
+                app.lasso_scope.set("Whole tomogram")
+                app.start_batch()
                 settle()
                 xy = [(85,72),(190,72),(190,140),(85,140)]
                 screen = [(round(app.offset[0]+(x+.5)*app.scale),round(app.offset[1]+(y+.5)*app.scale)) for x,y in xy]
@@ -411,11 +483,16 @@ class WorkflowTests(unittest.TestCase):
                     canvas.event_generate("<ButtonRelease-1>",x=screen[0][0],y=screen[0][1])
                     settle()
 
-                with patch("particle_curator.messagebox.askyesno",return_value=True) as confirm:
-                    drag()
+                drag()
+                self.assertEqual(app.batch_preview,{0,1})
+                self.assertEqual(set(app.project.groups["tomo_A"]),{0,1,2,3})
+                self.assertEqual(app.lasso_scope.get(),"Whole tomogram")
+                app.canvas.focus_set()
+                root.update()
+                app.canvas.event_generate("<KeyPress-Return>")
+                settle()
                 self.assertEqual(set(app.project.groups["tomo_A"]),{2,3})
                 self.assertEqual(len(app.project.undo_stack),1)
-                self.assertIn("Whole tomogram",confirm.call_args.args[1])
                 app.undo()
                 self.assertEqual(set(app.project.groups["tomo_A"]),{0,1,2,3})
                 app.redo()
@@ -439,6 +516,8 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(app.details.thickness.get(),"5")
                 np.testing.assert_array_equal(app.sampling.volume,[9,10,11])
                 self.assertEqual(app.review_queue.marks,{target:"reject"})
+                self.assertEqual(app.lasso_scope.get(),"Whole tomogram")
+                self.assertIsNone(app.batch_config)
                 self.assertEqual(app.review_panel.cutoff.get(),".53")
                 self.assertTrue(app.tomo_reviewed.get())
                 self.assertTrue(app.project.dirty)
