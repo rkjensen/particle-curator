@@ -265,6 +265,8 @@ class App:
         self.batch_preview = set()
         self.batch_preview_scene = None
         self.ring_items = {}
+        self.whole_projection_photo = None
+        self.whole_projection_ids = set()
         self.lasso_scope = tk.StringVar(value=dict(LASSO_SCOPES)['visible'])
         self.lasso_species = tk.StringVar(value=dict(LASSO_SPECIES)['all'])
         self.lasso_action = tk.StringVar(value=dict(LASSO_ACTIONS)['remove'])
@@ -574,8 +576,10 @@ class App:
         controls = ttk.Frame(self.lasso_bar,style="Card.TFrame")
         controls.pack(fill="x",pady=(5,0))
         self.batch_text = tk.StringVar(value="")
-        ttk.Label(controls,textvariable=self.batch_text,style="CardDim.TLabel").pack(side="left",fill="x",expand=True)
-        self.lasso_apply_btn = ttk.Button(controls,text="Apply  ↵",style="Accent.TButton",command=self.apply_batch)
+        # Do not let changing preview counts resize the canvas and invalidate
+        # the very selection the user just made.
+        ttk.Label(controls,textvariable=self.batch_text,style="CardDim.TLabel",width=1).pack(side="left",fill="x",expand=True)
+        self.lasso_apply_btn = ttk.Button(controls,text="Apply  ↵",width=19,style="Accent.TButton",command=self.apply_batch)
         self.lasso_apply_btn.pack(side="right",padx=(5,0))
         self.lasso_apply_btn.state(["disabled"])
         self.lasso_clear_btn = ttk.Button(controls,text="Clear",style="Small.TButton",command=self.cancel_batch_preview)
@@ -1310,6 +1314,8 @@ class App:
         canvas.delete("overlay")
         self.visible = []
         self.ring_items = {}
+        self.whole_projection_ids = set()
+        self.whole_projection_photo = None
         if self.gallery is not None:
             self.gallery.sync()
         self.sync_details()
@@ -1515,9 +1521,12 @@ class App:
                     if mark:
                         dot_color = {"keep":TEAL,"reject":"#ff7688","unsure":GOLD}[mark]
                         canvas.create_oval(x+prx-2,y-pry-2,x+prx+3,y-pry+3,fill=dot_color,outline=PLOT,tags="overlay")
+        self.draw_whole_projection()
         canvas.tag_raise("selected-ring")
         # A low-profile viewer readout stays legible over either image contrast.
         label = f"{self.plane.get()}   /   {len(self.visible):,} visible   /   {self.zoom:.2g}× fit"
+        if self.batch_config is not None and self.batch_config[0]=="tomogram":
+            label += f"   /   {len(self.whole_projection_ids):,} projected off-slice"
         hud = canvas.create_text(16,12,anchor="nw",fill=TEXT,text=label,font=(self.family,9,"bold"),tags="overlay")
         x1,y1,x2,y2 = canvas.bbox(hud)
         plate = canvas.create_rectangle(x1-7,y1-4,x2+7,y2+4,fill="#131d29",outline="#26374b",tags="overlay")
@@ -1916,13 +1925,15 @@ class App:
         if self.batch_config is None:
             self.batch_text.set("")
             return
-        _,action,species,species_scope = self.batch_config
+        scope,action,species,species_scope = self.batch_config
         if action=="assign" and not self.species_visible(species):
             self.batch_text.set("Show the active species before assigning.")
         elif action=="assign" and (species_scope=="active" or self.only_species.get()):
             self.batch_text.set("To assign other species, show all and choose All species.")
         elif action=="assign":
             self.batch_text.set(f"Target: {self.project.species_label(species)} · draw lasso")
+        elif scope=="tomogram":
+            self.batch_text.set("All depths in polygon · dots = off-slice · hidden species protected")
         elif self.only_species.get() or self.hidden_species:
             self.batch_text.set("Draw lasso · hidden species protected")
         else:
@@ -1935,6 +1946,59 @@ class App:
             self.batch_config = self.current_lasso_config()
             self.batch_hint()
             self.canvas.focus_set()
+            self.schedule()
+
+    def lasso_eligible(self,i):
+        _,action,species,species_scope=self.batch_config
+        c=self.project.classes[int(i)]
+        return ((species_scope!="active" or c==species) and self.species_visible(c)
+                and (action!="assign" or (c!=species and self.species_visible(species))))
+
+    def whole_lasso_points(self):
+        """Project every eligible centre in this volume, regardless of slice.
+
+        Use exactly the same centres for the overview and polygon hit-test.
+        Filtering is independent of sphere diameter and image slab averaging.
+        """
+        ids,xyz=self.get_points()
+        if not len(ids):return ids,np.empty((0,2))
+        valid=np.all((xyz>=-.5)&(xyz<self.volume.dims-.5),axis=1)
+        valid &= np.fromiter((self.lasso_eligible(i) for i in ids),dtype=bool,count=len(ids))
+        a,b,_=PLANES[self.plane.get()]
+        xy=(xyz[valid][:,[a,b]]+.5)*self.scale+np.asarray(self.offset)
+        w,h=self.canvas.winfo_width(),self.canvas.winfo_height()
+        inside=np.all((xy>=0)&(xy<[w,h]),axis=1)
+        return ids[valid][inside],xy[inside]
+
+    def draw_whole_projection(self):
+        """A single transparent raster, not one Tk item per off-slice pick."""
+        canvas=self.canvas
+        canvas.delete("whole-projection")
+        self.whole_projection_photo=None
+        self.whole_projection_ids=set()
+        if self.batch_config is None or self.batch_config[0]!="tomogram" or not self.volume or not self.transform:
+            return
+        ids,xy=self.whole_lasso_points()
+        off=np.fromiter((int(i) not in self.ring_items for i in ids),dtype=bool,count=len(ids))
+        ids,xy=ids[off],xy[off]
+        self.whole_projection_ids=set(map(int,ids))
+        if not len(ids):return
+        w,h=canvas.winfo_width(),canvas.winfo_height()
+        pixels=np.zeros((h,w,4),dtype=np.uint8)
+        x,y=np.floor(xy).astype(int).T
+        selected=np.fromiter((int(i) in self.batch_preview for i in ids),dtype=bool,count=len(ids))
+        # Draw muted crosses first, then selected crosses in yellow, so
+        # coincident projections cannot conceal a selected centre.
+        for mask,color in ((~selected,(130,190,205,185)),(selected,(255,234,0,255))):
+            xx,yy=x[mask],y[mask]
+            for dx,dy in ((0,0),(-1,0),(1,0),(0,-1),(0,1),(-2,0),(2,0),(0,-2),(0,2)):
+                u,v=xx+dx,yy+dy
+                ok=(u>=0)&(u<w)&(v>=0)&(v<h)
+                pixels[v[ok],u[ok]]=color
+        self.whole_projection_photo=ImageTk.PhotoImage(Image.fromarray(pixels),master=canvas)
+        item=canvas.create_image(0,0,image=self.whole_projection_photo,anchor="nw",tags=("overlay","whole-projection"))
+        canvas.tag_raise("selected-ring")
+        canvas.tag_raise("lasso")
 
     def highlight_batch(self,ids):
         new = set(map(int,ids))
@@ -1954,6 +2018,7 @@ class App:
                     self.canvas.tag_raise(item)
                 else:
                     self.canvas.dtag(item,"selected-ring")
+        self.draw_whole_projection()
         self.canvas.tag_raise("lasso")
 
     def clear_batch_preview(self,repaint=True):
@@ -1978,6 +2043,9 @@ class App:
             return
         self.clear_batch_preview()
         self.batch_config = None
+        self.canvas.delete("whole-projection")
+        self.whole_projection_photo=None
+        self.whole_projection_ids=set()
         self.lasso_bar.pack_forget()
         self.lasso_btn.configure(text="Lasso  L",style="Small.TButton")
         self.batch_text.set("")
@@ -2022,21 +2090,19 @@ class App:
             self.status.set("Lasso not applied. Keep the view still and draw a closed area.")
             return "break"
         scope,action,species,species_scope = self.batch_config
-        def eligible(i):
-            c = self.project.classes[int(i)]
-            return ((species_scope!="active" or c==species)
-                    and self.species_visible(c)
-                    and (action!="assign" or (c!=species and self.species_visible(species))))
         viewport=(self.canvas.winfo_width(),self.canvas.winfo_height())
         if scope=="visible":
             # Use already rendered screen coordinates, not every particle in
             # the volume. This is exactly the same polygon inclusion rule.
-            candidates=[(i,x,y) for i,x,y,_ in self.visible if eligible(i)]
+            candidates=[(i,x,y) for i,x,y,_ in self.visible if self.lasso_eligible(i)]
             selected=screen_lasso_ids([c[0] for c in candidates],
                                       [(c[1],c[2]) for c in candidates],polygon,viewport)
+        elif scope=="tomogram":
+            ids,xy=self.whole_lasso_points()
+            selected=screen_lasso_ids(ids,xy,polygon,viewport)
         else:
             ids,xyz = self.get_points()
-            mask = np.fromiter((eligible(i) for i in ids),dtype=bool,count=len(ids))
+            mask = np.fromiter((self.lasso_eligible(i) for i in ids),dtype=bool,count=len(ids))
             ids,xyz = ids[mask],xyz[mask]
             try:
                 depth = max(0,int(self.depth.get()))
@@ -2059,7 +2125,7 @@ class App:
         self.lasso_apply_btn.state(["!disabled"])
         self.lasso_clear_btn.state(["!disabled"])
         hidden = len(self.batch_preview.difference(self.ring_items))
-        self.batch_text.set(f"{len(selected):,} selected" + (f" · {hidden:,} not rendered" if hidden else " · preview"))
+        self.batch_text.set(f"{len(selected):,} selected" + (f" · {hidden:,} off-slice" if hidden else " · preview"))
         self.status.set(f"{verb} preview only. Apply with Enter or click the button; Clear cancels.")
         self.canvas.focus_set()
         return "break"

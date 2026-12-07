@@ -473,6 +473,76 @@ class WorkflowTests(unittest.TestCase):
                     self.assertEqual(crop.call_args.args[5],5)
             finally:root.destroy()
 
+    def test_whole_tomogram_lasso_projects_and_applies_across_depths(self):
+        import tkinter as tk
+        from demo import write_mrc
+        from particle_curator import App
+        with tempfile.TemporaryDirectory() as td:
+            folder=Path(td)
+            for name in ("A","B"):
+                write_mrc(folder/(name+".mrc"),np.zeros((64,64,64)),voxel=(10,10,10))
+            root=tk.Tk();root.geometry("1050x720");app=App(root)
+            errors=[];root.report_callback_exception=lambda *e:errors.append(e)
+            def settle():
+                for _ in range(3):
+                    root.update();app.draw_now();root.update_idletasks();time.sleep(.018)
+                self.assertFalse(errors,errors)
+            try:
+                self.assertTrue(app.new_star(folder/"whole.star",folder=folder,centered=False,pixel_size=10))
+                a,b=app.project.define_species("Ribosome"),app.project.define_species("Complex")
+                app.activate_species(a) if a in app.species_menu else None
+                ids=[app.project.add("A",[x,y,z],species=c) for x,y,z,c in
+                     [(20,20,32,a),(22,22,2,a),(24,24,61,b),(26,26,4,0),(50,50,5,b)]]
+                other=app.project.add("B",[20,20,2],species=b)
+                app.changed();app.activate_species(a);app.set_slice(32)
+                app.ring_diameter_text.set("100");app.depth.set("0")
+                app.image_slab.set("0");settle()
+                app.start_batch();settle()
+                app.lasso_combos[0].set("Whole tomogram")
+                app.lasso_combos[0].event_generate("<<ComboboxSelected>>")
+                settle()
+                self.assertEqual(app.batch_config[0],"tomogram")
+                self.assertEqual(app.whole_projection_ids,set(ids[1:]))
+                self.assertIsNotNone(app.whole_projection_photo)
+                def drag():
+                    points=[(15,15),(35,15),(35,35),(15,35)]
+                    screen=[(round(app.offset[0]+(x+.5)*app.scale),round(app.offset[1]+(y+.5)*app.scale)) for x,y in points]
+                    c=app.canvas
+                    c.event_generate("<ButtonPress-1>",x=screen[0][0],y=screen[0][1])
+                    for x,y in screen[1:]:c.event_generate("<Motion>",x=x,y=y,state=256)
+                    c.event_generate("<ButtonRelease-1>",x=screen[0][0],y=screen[0][1])
+                    settle()
+                drag()
+                self.assertEqual(app.batch_preview,set(ids[:4]))
+                self.assertIn("3 off-slice",app.batch_text.get())
+                self.assertEqual(set(app.project.rows),set(ids+[other]))
+                app.lasso_apply_btn.invoke();settle()
+                self.assertEqual(set(app.project.rows),{ids[4],other})
+                app.undo();settle()
+                self.assertEqual(set(app.project.rows),set(ids+[other]))
+                app.lasso_combos[1].set("Active species")
+                app.lasso_combos[1].event_generate("<<ComboboxSelected>>");settle()
+                drag();self.assertEqual(app.batch_preview,set(ids[:2]))
+                app.cancel_batch_preview();settle()
+                app.lasso_combos[1].set("All species")
+                app.lasso_combos[1].event_generate("<<ComboboxSelected>>")
+                app.lasso_combos[2].set("Assign to active")
+                app.lasso_combos[2].event_generate("<<ComboboxSelected>>");settle()
+                drag();self.assertEqual(app.batch_preview,set(ids[2:4]))
+                app.apply_batch();settle()
+                self.assertEqual([app.project.classes[i] for i in ids],[a,a,a,a,b])
+                self.assertEqual(app.project.classes[other],b)
+                app.undo();settle()
+                app.lasso_combos[2].set("Remove")
+                app.lasso_combos[2].event_generate("<<ComboboxSelected>>")
+                app.toggle_species_visibility(b);settle()
+                drag();self.assertEqual(app.batch_preview,{ids[0],ids[1],ids[3]})
+                app.cancel_batch_preview()
+                app.finish_batch_mode();settle()
+                self.assertFalse(app.whole_projection_ids)
+                self.assertFalse(app.canvas.find_withtag("whole-projection"))
+            finally:root.destroy()
+
     def test_native_species_panel_counts_visibility_and_session(self):
         import tkinter as tk
         from demo import write_mrc

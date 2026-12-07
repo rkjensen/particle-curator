@@ -191,8 +191,12 @@ whose projected centre is inside the lasso,
 including spherical cross-sections on neighbouring slices. Hidden or
 out-of-slice particles are not selected. Optional scopes **Current slice
 centres**, **Centre slab** (Pick depth ± setting), and **Whole tomogram** retain
-centre-based selection; whole-tomogram mode projects all depths, even
-particles not visible in the overlay.
+centre-based selection; whole-tomogram mode projects all depths in the
+current tomogram, independent of slice, particle diameter or image slab.
+Off-slice eligible centres appear as small muted crosses and turn yellow
+when selected; the preview count explicitly reports off-slice picks. Draw
+around the projected centres, then apply. Hidden species remain protected
+and other tomograms are not affected.
 
 Choose **All species** (including unassigned) or **Active species**, then
 **Remove** or **Assign to active** in the toolbar. **Show only active** still
