@@ -20,6 +20,7 @@ REFERENCES = {"rlnImageName", "rlnCtfImage", "rlnReconstructImageName",
               "rlnTomoVisibleFrames", "rlnTomoSubtomogramName", "rlnImageNameOriginal"}
 SPECIES_COMMENT = re.compile(r"^# ParticleCurator species-map v1 ([^\r\n]*)\r?\n?", re.MULTILINE)
 CLASS = "rlnClassNumber"
+MANUAL_MARKER = "# ParticleCurator manual-picking v1"
 
 ZERO_FIELDS = {p+a+s for p in ("rlnOrigin",) for a in "XYZ" for s in ("", "Angst", "Angstrom")}
 ZERO_FIELDS |= {"rlnAngle"+a+s for a in ("Rot", "Tilt", "Psi") for s in ("", "Prior")}
@@ -62,6 +63,55 @@ def token_line(tokens):
 
 
 class StarProject:
+    @classmethod
+    def create_manual(cls, output, *, centered=False, binning=1.0):
+        """Create a coordinate-only STAR and immutable source for sessions."""
+        output = Path(output).absolute()
+        if output.suffix.lower() != ".star":
+            raise ValueError("Choose a filename ending in .star.")
+        binning = float(binning)
+        if not math.isfinite(binning) or binning <= 0:
+            raise ValueError("Reconstruction binning must be positive and finite.")
+        cols = ("rlnTomoName",) + (CENTERED if centered else PIXELS)
+        text = f"{MANUAL_MARKER} binning={binning:.17g}\n\ndata_particles\n\nloop_\n"
+        text += "".join(f"_{c} #{i}\n" for i,c in enumerate(cols,1))
+        source = output.with_name("." + output.name + ".manual-source.star")
+        created = []
+        try:
+            # Exclusive creation protects existing files and symlinks.
+            for path in (source, output):
+                with path.open("x", encoding="utf-8", newline="\n") as out:
+                    created.append(path)
+                    out.write(text)
+                    out.flush()
+                    os.fsync(out.fileno())
+            return cls(source)
+        except Exception:
+            for path in reversed(created):
+                path.unlink(missing_ok=True)
+            raise
+
+    @property
+    def manual_binning(self):
+        match = re.search(r"^" + re.escape(MANUAL_MARKER) + r" binning=([^\s]+)$",
+                          self.text, re.MULTILINE)
+        if match:
+            try:
+                factor = float(match[1])
+                if math.isfinite(factor) and factor > 0:
+                    return factor
+            except ValueError:
+                pass
+        return None
+
+    @property
+    def display_name(self):
+        name = self.path.name
+        suffix = ".manual-source.star"
+        if self.manual_binning is not None and name.startswith(".") and name.endswith(suffix):
+            return name[1:-len(suffix)]
+        return name
+
     def __init__(self, path):
         self.path = Path(path)
         # Keep all text outside the selected particle table verbatim (including newlines).
@@ -416,7 +466,7 @@ class StarProject:
         if not by_class:
             raise ValueError("There are no particles to export.")
         outputs = []
-        prefix = re.sub(r"[^a-zA-Z0-9._-]+", "_", self.path.stem).strip("._-")[:48] or "particles"
+        prefix = re.sub(r"[^a-zA-Z0-9._-]+", "_", Path(self.display_name).stem).strip("._-")[:48] or "particles"
         for c, ids in sorted(by_class.items()):
             label = self.species_label(c)
             slug = re.sub(r"[^a-zA-Z0-9]+", "_", label).strip("_").lower()[:48] or "species"
@@ -498,6 +548,28 @@ class Transform:
 def stem(name):
     return Path(str(name).replace("\\","/")).stem if Path(
         str(name).replace("\\","/")).suffix.lower() in VOLUME_EXTENSIONS else str(name).replace("\\","/").rsplit("/",1)[-1]
+
+
+def manual_volume_names(root, files):
+    """Use unique stems; disambiguate duplicate stems by relative filenames."""
+    files = sorted(files)
+    counts = defaultdict(int)
+    for path in files:
+        counts[path.stem.casefold()] += 1
+    result, used = {}, set()
+    for path in files:
+        name = path.stem if counts[path.stem.casefold()] == 1 else path.relative_to(root).as_posix()
+        if name.casefold() in used:
+            name = path.relative_to(root).as_posix()
+        candidate = name
+        n = 2
+        while candidate.casefold() in used:
+            candidate = f"{name} [{n}]"
+            n += 1
+        quote(candidate)
+        used.add(candidate.casefold())
+        result[candidate] = path
+    return result
 
 
 def match_volumes(root, names, files):

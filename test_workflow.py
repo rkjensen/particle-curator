@@ -12,6 +12,65 @@ import numpy as np
 
 @unittest.skipUnless(os.environ.get("TEST_CURATOR_GUI"),"set TEST_CURATOR_GUI=1 with a display")
 class WorkflowTests(unittest.TestCase):
+    def test_create_manual_star_pick_save_and_resume(self):
+        import tkinter as tk
+        from demo import generate
+        from model import StarProject, PIXELS
+        from particle_curator import App
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            generate(folder)
+            root = tk.Tk()
+            app = App(root)
+            output = folder/"manual.star"
+            try:
+                with patch("particle_curator.NewStarDialog",return_value=SimpleNamespace(result=(False,4.0))):
+                    self.assertTrue(app.new_star(output,folder=folder))
+                root.update()
+                app.draw_now()
+                self.assertEqual(app.project.coord_cols,PIXELS)
+                self.assertEqual(app.mode.get(),"Add")
+                self.assertEqual(set(app.project.names),{"tomo_A","tomo_B"})
+                self.assertEqual(app.active,("star","tomo_A"))
+                self.assertFalse(app.project.rows)
+                for name in ("tomo_A","tomo_B"):
+                    app.activate(("star",name))
+                    app.set_slice(20)
+                    root.update()
+                    app.draw_now()
+                    x,y = app.offset
+                    event = SimpleNamespace(x=x+30.5*app.scale,y=y+40.5*app.scale,state=0)
+                    app.left_click(event)
+                self.assertEqual(len(app.project.rows),2)
+                np.testing.assert_allclose(list(app.project.xyz.values()),[[120,160,80]]*2)
+                app.undo()
+                self.assertEqual(len(app.project.rows),1)
+                app.redo()
+                self.assertTrue(app.save())
+                saved = StarProject(output)
+                self.assertEqual(len(saved.rows),2)
+                self.assertEqual(saved.manual_binning,4)
+                source = app.project.path
+                self.assertFalse(StarProject(source).rows)
+                state = folder/"manual.curation.json"
+                with patch("particle_curator.filedialog.asksaveasfilename",return_value=str(state)):
+                    self.assertTrue(app.save_session())
+                self.assertTrue(app.open_session(state))
+                root.update()
+                self.assertEqual(len(app.project.rows),2)
+                np.testing.assert_allclose(app.transform.factor,[4]*3)
+                current = app.project
+                with patch("particle_curator.NewStarDialog",return_value=SimpleNamespace(result=None)):
+                    self.assertFalse(app.new_star(folder/"cancel.star",folder=folder))
+                self.assertIs(app.project,current)
+                self.assertFalse((folder/"cancel.star").exists())
+                with patch("particle_curator.messagebox.showerror"):
+                    self.assertFalse(app.new_star(output,folder=folder,centered=False))
+                self.assertIs(app.project,current)
+                self.assertEqual(len(StarProject(output).rows),2)
+            finally:
+                root.destroy()
+
     def test_scored_review_linked_lasso_session_and_export(self):
         import tkinter as tk
         from demo import generate
