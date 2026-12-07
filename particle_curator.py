@@ -1,5 +1,6 @@
 """Particle Curator desktop application. Run: python particle_curator.py"""
 from collections import OrderedDict
+from dataclasses import replace
 from pathlib import Path
 import argparse
 import math
@@ -564,6 +565,7 @@ class App:
         self.folder = folder
         self.overrides.update(mappings)
         project.names.update(mappings)
+        self.entries = {}
         self.query.set("")
         self.last_output = Path(path).absolute()
         self.rebuild()
@@ -755,7 +757,11 @@ class App:
             factor = result.factor if manual_ratio is None else manual_ratio
             if (not self.project.centered and self.project.manual_binning is not None
                     and manual_ratio is None and d.get("coordinate_override") is None):
-                factor = self.project.manual_binning
+                factor = np.repeat(self.project.manual_binning, 3)
+                if np.isfinite(result.volume).all():
+                    self.sampling = result = replace(result, coordinate=result.volume/factor,
+                        coordinate_source="Manual project coordinate-grid ratio",
+                        warnings=tuple(w for w in result.warnings if "assumes 1:1" not in w))
             self.transform = Transform(self.project.centered,v.dims,result.volume,factor,d.get("base",0))
         except ValueError as e:
             self.transform_error = str(e)
@@ -765,6 +771,8 @@ class App:
             mode = f"RELION XYZ px  |  {format_xyz(factor)} STAR px/voxel"
             if manual_ratio is not None:
                 mode += " (manual)"
+            elif self.project.manual_binning is not None and d.get("coordinate_override") is None:
+                mode += " (new STAR grid)"
             mode += f"  |  index base {d.get('base',0)}"
         self.coord.set(f"{xy} voxels  |  {mode}")
         detail = f"Volume: {format_xyz(result.volume)} Å/voxel ({result.volume_source})"

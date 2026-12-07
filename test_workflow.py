@@ -64,7 +64,7 @@ class WorkflowTests(unittest.TestCase):
                     self.assertFalse(app.new_star(folder/"cancel.star",folder=folder))
                 self.assertIs(app.project,current)
                 self.assertFalse((folder/"cancel.star").exists())
-                with patch("particle_curator.messagebox.showerror"):
+                with patch("particle_curator.messagebox.showerror"), patch.object(app,"confirm_discard",return_value=True):
                     self.assertFalse(app.new_star(output,folder=folder,centered=False))
                 self.assertIs(app.project,current)
                 self.assertEqual(len(StarProject(output).rows),2)
