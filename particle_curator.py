@@ -12,7 +12,7 @@ from PIL import Image, ImageTk
 from model import StarProject, Transform, Volume, VOLUME_EXTENSIONS, match_volumes, stem, manual_volume_names
 from sampling import StarSampling
 from origins import OriginShifts, valid_voxel
-from batch import lasso_ids
+from batch import lasso_ids, screen_lasso_ids
 from detail_views import DetailViews
 from review import ReviewPanel, ReviewQueue, NO_SCORE
 from session import load_session, read_session_paths, save_session
@@ -236,46 +236,13 @@ class SamplingDialog(simpledialog.Dialog):
 
 
 LASSO_SCOPES = (
-    ("visible", "All visible particles (default)"),
+    ("visible", "Visible particles"),
     ("slice", "Current slice centres"),
-    ("slab", "Centre slab (Slab ± setting)"),
-    ("tomogram", "Whole tomogram (all depths projected)"),
+    ("slab", "Centre slab"),
+    ("tomogram", "Whole tomogram"),
 )
-
-
-class BatchDialog(simpledialog.Dialog):
-    def __init__(self,parent,species_label,only_species=False):
-        self.species_label = species_label
-        self.only_species = only_species
-        super().__init__(parent,title="Batch lasso")
-
-    def body(self,master):
-        master.configure(bg=BG,padx=10,pady=6)
-        self.scope = tk.StringVar(value="visible")
-        self.species_scope = tk.StringVar(value="active" if self.only_species else "all")
-        self.action = tk.StringVar(value="remove")
-        ttk.Label(master,text="Limit the lasso to:",style="ViewTitle.TLabel").pack(anchor="w")
-        for value,text in LASSO_SCOPES:
-            ttk.Radiobutton(master,text=text,variable=self.scope,value=value).pack(anchor="w",pady=2)
-        ttk.Separator(master).pack(fill="x",pady=6)
-        ttk.Label(master,text="Species",style="ViewTitle.TLabel").pack(anchor="w")
-        ttk.Radiobutton(master,text="All species (including unassigned)",variable=self.species_scope,value="all").pack(anchor="w",pady=2)
-        ttk.Radiobutton(master,text=f"Active species only — {self.species_label}",
-                        variable=self.species_scope,value="active").pack(anchor="w",pady=2)
-        if self.only_species:
-            ttk.Label(master,text="Show only active is on: hidden species are excluded.",
-                      style="Dim.TLabel",wraplength=390).pack(anchor="w",pady=(4,0))
-        ttk.Separator(master).pack(fill="x",pady=6)
-        ttk.Label(master,text="Action",style="ViewTitle.TLabel").pack(anchor="w")
-        ttk.Radiobutton(master,text="Remove picks",variable=self.action,value="remove").pack(anchor="w",pady=2)
-        ttk.Radiobutton(master,text=f"Assign to {self.species_label}",
-                        variable=self.action,value="assign").pack(anchor="w",pady=2)
-        ttk.Label(master,text="Enclose ring centres, then confirm. To reassign other species, choose All species. One Undo reverses the batch.",
-                  style="Dim.TLabel",wraplength=390).pack(anchor="w",pady=(8,0))
-
-    def apply(self):
-        self.result = self.scope.get(),self.action.get(),self.species_scope.get()
-
+LASSO_SPECIES = (("all","All species"),("active","Active species"))
+LASSO_ACTIONS = (("remove","Remove"),("assign","Assign to active"))
 
 class App:
     def __init__(self, root):
@@ -295,6 +262,11 @@ class App:
         self.review_enabled = tk.BooleanVar(value=False)
         self.batch_config = self.lasso = self.pending_focus = None
         self.batch_preview = set()
+        self.batch_preview_scene = None
+        self.ring_items = {}
+        self.lasso_scope = tk.StringVar(value=dict(LASSO_SCOPES)['visible'])
+        self.lasso_species = tk.StringVar(value=dict(LASSO_SPECIES)['all'])
+        self.lasso_action = tk.StringVar(value=dict(LASSO_ACTIONS)['remove'])
         self.star_sampling = self.sampling = self.origin_model = None
         self.apply_origins = tk.BooleanVar(value=True)
         self.origin_warning = tk.StringVar(value="")
@@ -342,7 +314,7 @@ class App:
                             if f.casefold() in families), native)
         self.init_style()
         self.build()
-        self.mode.trace_add("write",lambda *a:self.schedule())
+        self.mode.trace_add("write",self.tool_mode_changed)
         self.ring_diameter_text.trace_add("write",self.ring_diameter_changed)
         self.sphere_rings.trace_add("write",self.ring_mode_changed)
         for state_var in (self.mode,self.window,self.invert,self.depth,self.show_marks):
@@ -526,10 +498,34 @@ class App:
                         command=self.toggle_details).pack(side="left",padx=(0,7))
         ttk.Checkbutton(workflow,text="Review queue",variable=self.review_enabled,
                         command=self.toggle_review_panel).pack(side="left",padx=(0,7))
-        self.lasso_btn = ttk.Button(workflow,text="Lasso...",style="Small.TButton",command=self.start_batch)
+        self.lasso_btn = ttk.Button(workflow,text="Lasso  L",style="Small.TButton",command=self.start_batch)
         self.lasso_btn.pack(side="left")
+        # No modal window: pack the controls only while the lasso is active.
+        self.lasso_bar = ttk.Frame(view,style="Card.TFrame",padding=(8,5))
+        options = ttk.Frame(self.lasso_bar,style="Card.TFrame")
+        options.pack(fill="x")
+        self.lasso_combos = []
+        for column,(label,var,choices,width) in enumerate((
+            ("Scope",self.lasso_scope,LASSO_SCOPES,20),
+            ("Species",self.lasso_species,LASSO_SPECIES,14),
+            ("Action",self.lasso_action,LASSO_ACTIONS,16),
+        )):
+            ttk.Label(options,text=label,style="CardDim.TLabel").grid(row=0,column=column,sticky="w",padx=(0,5))
+            combo = ttk.Combobox(options,textvariable=var,values=[v for _,v in choices],width=width,state="readonly")
+            combo.grid(row=1,column=column,sticky="ew",padx=(0,5))
+            combo.bind("<<ComboboxSelected>>",self.lasso_options_changed)
+            options.columnconfigure(column,weight=1)
+            self.lasso_combos.append(combo)
+        controls = ttk.Frame(self.lasso_bar,style="Card.TFrame")
+        controls.pack(fill="x",pady=(5,0))
         self.batch_text = tk.StringVar(value="")
-        ttk.Label(workflow,textvariable=self.batch_text,style="CardDim.TLabel").pack(side="left",padx=7)
+        ttk.Label(controls,textvariable=self.batch_text,style="CardDim.TLabel").pack(side="left",fill="x",expand=True)
+        self.lasso_apply_btn = ttk.Button(controls,text="Apply  ↵",style="Accent.TButton",command=self.apply_batch)
+        self.lasso_apply_btn.pack(side="right",padx=(5,0))
+        self.lasso_apply_btn.state(["disabled"])
+        self.lasso_clear_btn = ttk.Button(controls,text="Clear",style="Small.TButton",command=self.cancel_batch_preview)
+        self.lasso_clear_btn.pack(side="right")
+        self.lasso_clear_btn.state(["disabled"])
         self.review_panel = ReviewPanel(view,on_step=self.review_step,on_mark=self.review_mark,
                                         on_remove_rejected=self.remove_rejected,on_change=self.review_settings_changed)
         self.viewport = ttk.Frame(view)
@@ -607,6 +603,7 @@ class App:
         return self.save() if ans else ans is False
 
     def init_project(self,project,sampling):
+        self.finish_batch_mode()
         self.project,self.star_sampling = project,sampling
         self.origin_model = OriginShifts(project,sampling)
         self.apply_origins.set(True)
@@ -1000,6 +997,8 @@ class App:
             self.filter_species()
 
     def filter_species(self):
+        if self.batch_config is not None:
+            self.lasso_options_changed()
         self.session_change()
         if self.only_species.get():
             self.selected = None
@@ -1117,6 +1116,7 @@ class App:
         canvas = self.canvas
         canvas.delete("overlay")
         self.visible = []
+        self.ring_items = {}
         self.sync_details()
         w,h = canvas.winfo_width(),canvas.winfo_height()
         if w < 5 or h < 5:
@@ -1148,6 +1148,9 @@ class App:
         ox = (w-dims[ax]*sw)/2 + self.pan[0]
         oy = (h-dims[bx]*sw)/2 + self.pan[1]
         self.scale,self.offset = sw,(ox,oy)
+        if self.batch_preview_scene is not None and self.batch_preview_scene != self.scene_key():
+            self.clear_batch_preview(repaint=False)
+            self.status.set("Lasso preview cleared because the view changed.")
         params = (cx,k,self.invert.get(),self.window.get())
         viewport_key = (params,w,h,sw,ox,oy)
         if viewport_key != self.viewport_key:
@@ -1242,17 +1245,17 @@ class App:
                     continue
                 self.visible.append((i,x,y,dz))
                 active = i == self.selected or i in self.batch_preview
-                added = i in self.project.add_ids
-                color = PICK_SELECTED if active else SPECIES_COLORS[(c-1)%len(SPECIES_COLORS)] if c else PICK_ADDED if added else PICK_EXISTING
+                color = self.particle_color(i,active)
                 # Both strokes use precisely the same bounding box for every
                 # state. Selection changes color, never diameter.
                 bbox = (x-prx,y-pry,x+prx,y+pry)
                 dash = (4,3) if sections is None and dz>.5 else ()
                 tags = ("overlay",f"particle:{i}") + (("selected-ring",) if active else ())
-                canvas.create_oval(*bbox,outline=PICK_HALO,width=PICK_HALO_WIDTH,
+                halo_item = canvas.create_oval(*bbox,outline=PICK_HALO,width=PICK_HALO_WIDTH,
                                    dash=dash,tags=tags+("particle-halo",))
-                canvas.create_oval(*bbox,outline=color,width=PICK_LINE_WIDTH,
+                ring_item = canvas.create_oval(*bbox,outline=color,width=PICK_LINE_WIDTH,
                                    dash=dash,tags=tags+("particle-ring",))
+                self.ring_items[i] = (halo_item,ring_item)
                 if self.review_enabled.get() and self.review_queue:
                     mark = self.review_queue.marks.get(i)
                     if mark:
@@ -1265,6 +1268,7 @@ class App:
         x1,y1,x2,y2 = canvas.bbox(hud)
         plate = canvas.create_rectangle(x1-7,y1-4,x2+7,y2+4,fill="#131d29",outline="#26374b",tags="overlay")
         canvas.tag_lower(plate,hud)
+        canvas.tag_raise("lasso")
 
     def picked_xyz(self,event):
         if self.volume is None or self.scale <= 0:
@@ -1411,6 +1415,8 @@ class App:
         self.changed()
 
     def changed(self):
+        if self.batch_config is not None and self.batch_preview:
+            self.clear_batch_preview(repaint=False)
         self.refresh_species()
         self.point_cache = None
         self.visible = []
@@ -1608,46 +1614,120 @@ class App:
         self.session_change(force=True)
         self.refresh_list()
 
-    def start_batch(self):
-        if not self.project or not self.volume or not self.transform or not self.entries[self.active][0]:
-            self.status.set("Choose a matched tomogram before using the lasso.")
-            return
+    def particle_color(self,i,active=False):
+        c = self.project.classes[i]
+        return (PICK_SELECTED if active else SPECIES_COLORS[(c-1)%len(SPECIES_COLORS)] if c
+                else PICK_ADDED if i in self.project.add_ids else PICK_EXISTING)
+
+    def tool_mode_changed(self,*_):
         if self.batch_config is not None:
             self.finish_batch_mode()
-            self.status.set("Lasso canceled.")
-            return
-        species = self.species_id
-        response = BatchDialog(self.root,self.project.species_label(species),self.only_species.get()).result
-        if not response:
-            return
-        scope,action,species_scope = response
-        self.show_marks.set(True)
-        self.batch_config = (scope,action,species,species_scope)
         self.schedule()
-        self.lasso_btn.configure(text="Cancel lasso")
-        species_label = "active species" if species_scope=="active" or self.only_species.get() else "all species"
-        self.batch_text.set(f"{dict(LASSO_SCOPES)[scope]} · {species_label}")
-        self.status.set("Drag around the picks, then release to preview. Esc cancels.")
+
+    def current_lasso_config(self):
+        def key(choices,var,default):
+            return next((k for k,label in choices if label==var.get()),default)
+        return (key(LASSO_SCOPES,self.lasso_scope,"visible"),
+                key(LASSO_ACTIONS,self.lasso_action,"remove"),self.species_id,
+                key(LASSO_SPECIES,self.lasso_species,"all"))
+
+    def start_batch(self):
+        if self.batch_config is not None:
+            self.finish_batch_mode()
+            self.status.set("Lasso closed.")
+            return
+        if not self.project or not self.volume or not self.transform or not self.entries.get(self.active,(None,None))[0]:
+            self.status.set("Choose a matched tomogram before using the lasso.")
+            return
+        self.show_marks.set(True)
+        self.batch_config = self.current_lasso_config()
+        self.lasso_bar.pack(fill="x",before=self.viewport,pady=(0,5))
+        self.lasso_btn.configure(text="Exit lasso",style="Accent.TButton")
+        self.batch_hint()
         self.canvas.focus_set()
+        self.status.set("Draw around ring centres. Enter applies the preview; Esc cancels.")
+        self.schedule()
+
+    def batch_hint(self):
+        if self.batch_config is None:
+            self.batch_text.set("")
+            return
+        _,action,species,species_scope = self.batch_config
+        if action=="assign" and (species_scope=="active" or self.only_species.get()):
+            self.batch_text.set("To assign other species, show all and choose All species.")
+        elif action=="assign":
+            self.batch_text.set(f"Target: {self.project.species_label(species)} · draw lasso")
+        elif self.only_species.get():
+            self.batch_text.set("Draw lasso · hidden species protected")
+        else:
+            self.batch_text.set("Draw lasso · Enter applies · Esc cancels")
+
+    def lasso_options_changed(self,event=None):
+        self.session_change()
+        if self.batch_config is not None:
+            self.clear_batch_preview()
+            self.batch_config = self.current_lasso_config()
+            self.batch_hint()
+            self.canvas.focus_set()
+
+    def highlight_batch(self,ids):
+        new = set(map(int,ids))
+        changed = self.batch_preview.symmetric_difference(new)
+        self.batch_preview = new
+        # Recolor only changed ring items; never reload the image or rebuild all
+        # overlays just to show a lasso preview.
+        for i in changed:
+            if i not in self.ring_items or i not in self.project.rows:
+                continue
+            halo,ring = self.ring_items[i]
+            active = i==self.selected or i in new
+            self.canvas.itemconfigure(ring,outline=self.particle_color(i,active))
+            for item in (halo,ring):
+                if active:
+                    self.canvas.addtag_withtag("selected-ring",item)
+                    self.canvas.tag_raise(item)
+                else:
+                    self.canvas.dtag(item,"selected-ring")
+        self.canvas.tag_raise("lasso")
+
+    def clear_batch_preview(self,repaint=True):
+        self.lasso = None
+        self.batch_preview_scene = None
+        self.canvas.delete("lasso")
+        if repaint:
+            self.highlight_batch(())
+        else:
+            self.batch_preview.clear()
+        self.lasso_apply_btn.state(["disabled"])
+        self.lasso_clear_btn.state(["disabled"])
+        self.batch_hint()
+
+    def cancel_batch_preview(self):
+        self.clear_batch_preview()
+        self.canvas.focus_set()
+        self.status.set("Lasso preview cleared; no picks changed.")
 
     def finish_batch_mode(self):
-        self.batch_config = self.lasso = None
-        self.batch_preview.clear()
-        if hasattr(self,"canvas"):
-            self.canvas.delete("lasso")
-            self.lasso_btn.configure(text="Lasso...")
-            self.batch_text.set("")
-            self.schedule()
+        if self.batch_config is None:
+            return
+        self.clear_batch_preview()
+        self.batch_config = None
+        self.lasso_bar.pack_forget()
+        self.lasso_btn.configure(text="Lasso  L",style="Small.TButton")
+        self.batch_text.set("")
+        self.schedule()
 
     def scene_key(self):
-        return (self.active,self.plane.get(),int(self.slice_var.get()),self.zoom,self.pan,
+        return (id(self.project),self.active,self.plane.get(),int(self.slice_var.get()),self.zoom,self.pan,
                 self.offset,self.scale,self.canvas.winfo_width(),self.canvas.winfo_height(),
                 self.only_species.get(),self.species_id,self.apply_origins.get(),id(self.transform),
                 self.depth.get(),self.show_marks.get(),self.sphere_rings.get(),self.ring_diameter_A,
-                self.project.mark if self.project else 0)
+                self.batch_config,self.project.mark if self.project else 0)
 
     def lasso_start(self,event):
-        self.canvas.delete("lasso")
+        self.clear_batch_preview()
+        self.batch_config = self.current_lasso_config()
+        self.batch_hint()
         self.lasso = (self.scene_key(),[(event.x,event.y)])
         return "break"
 
@@ -1671,55 +1751,72 @@ class App:
             polygon.append((event.x,event.y))
         self.draw_now()
         if scene != self.scene_key() or len(polygon)<3:
-            self.finish_batch_mode()
+            self.clear_batch_preview()
             self.status.set("Lasso not applied. Keep the view still and draw a closed area.")
             return "break"
         scope,action,species,species_scope = self.batch_config
-        ids,xyz = self.get_points()
-        # The overlay is the source of truth for visible scope, including
-        # physical sphere intersections, origin shifts and species filtering.
-        visible_ids = {i for i,*_ in self.visible} if scope=="visible" else None
-        if species_scope=="active" or self.only_species.get():
-            mask = np.array([(species_scope!="active" or self.project.classes[int(i)]==species)
-                             and (not self.only_species.get() or self.project.classes[int(i)]==self.species_id)
-                             for i in ids],dtype=bool)
+        def eligible(i):
+            c = self.project.classes[int(i)]
+            return ((species_scope!="active" or c==species)
+                    and (not self.only_species.get() or c==self.species_id)
+                    and (action!="assign" or c!=species))
+        viewport=(self.canvas.winfo_width(),self.canvas.winfo_height())
+        if scope=="visible":
+            # Use already rendered screen coordinates, not every particle in
+            # the volume. This is exactly the same polygon inclusion rule.
+            candidates=[(i,x,y) for i,x,y,_ in self.visible if eligible(i)]
+            selected=screen_lasso_ids([c[0] for c in candidates],
+                                      [(c[1],c[2]) for c in candidates],polygon,viewport)
+        else:
+            ids,xyz = self.get_points()
+            mask = np.fromiter((eligible(i) for i in ids),dtype=bool,count=len(ids))
             ids,xyz = ids[mask],xyz[mask]
-        try:
-            depth = max(0,int(self.depth.get()))
-        except ValueError:
-            depth = 1
-        selected = lasso_ids(ids,xyz,polygon,axes=PLANES[self.plane.get()],slice_index=int(self.slice_var.get()),
-                            scope=scope,depth=depth,dims=self.volume.dims,offset=self.offset,scale=self.scale,
-                            viewport=(self.canvas.winfo_width(),self.canvas.winfo_height()),visible_ids=visible_ids)
-        if action == "assign":
-            selected = [int(i) for i in selected if self.project.classes[int(i)] != species]
-        if len(selected)==0:
-            self.finish_batch_mode()
+            try:
+                depth = max(0,int(self.depth.get()))
+            except ValueError:
+                depth = 1
+            selected = lasso_ids(ids,xyz,polygon,axes=PLANES[self.plane.get()],slice_index=int(self.slice_var.get()),
+                                scope=scope,depth=depth,dims=self.volume.dims,offset=self.offset,scale=self.scale,
+                                viewport=viewport)
+        self.canvas.delete("lasso")
+        if not len(selected):
+            self.clear_batch_preview()
+            self.batch_text.set("No matching picks · draw again")
             self.status.set("No picks would change inside the lasso.")
             return "break"
-        self.batch_preview = set(map(int,selected))
         self.canvas.create_line(*(v for pair in polygon+[polygon[0]] for v in pair),fill=TEAL,width=2,tags="lasso")
-        self.schedule()
+        self.highlight_batch(selected)
+        self.batch_preview_scene = scene
+        verb = "Remove" if action=="remove" else "Assign"
+        self.lasso_apply_btn.configure(text=f"{verb} {len(selected):,}  ↵")
+        self.lasso_apply_btn.state(["!disabled"])
+        self.lasso_clear_btn.state(["!disabled"])
+        hidden = len(self.batch_preview.difference(self.ring_items))
+        self.batch_text.set(f"{len(selected):,} selected" + (f" · {hidden:,} not rendered" if hidden else " · preview"))
+        self.status.set(f"{verb} preview only. Apply with Enter or click the button; Clear cancels.")
+        self.canvas.focus_set()
+        return "break"
+
+    def apply_batch(self):
+        if self.batch_config is None or not self.batch_preview:
+            return
         self.draw_now()
-        self.canvas.tag_raise("lasso")
-        verb = "Remove" if action=="remove" else "Reassign"
-        label = f" to {self.project.species_label(species)}" if action=="assign" else ""
-        scope_label = dict(LASSO_SCOPES)[scope]
-        species_label = (f"Active only — {self.project.species_label(species)}" if species_scope=="active"
-                         else "All species (visible species filter applied)" if self.only_species.get() else "All species")
-        accept = messagebox.askyesno("Confirm lasso edit",
-                     f"{verb} {len(selected):,} picks{label}?\nScope: {scope_label}.\nSpecies: {species_label}.\nOne Undo reverses the batch.",
-                     parent=self.root)
-        self.finish_batch_mode()
-        if accept:
-            count = (self.project.remove_many(selected) if action=="remove"
-                     else self.project.assign_many(selected,species))
-            if self.selected not in self.project.rows:
-                self.selected = None
-            self.status.set(f"{verb} batch applied to {count:,} picks. Ctrl+Z to undo.")
-            self.changed()
-        else:
-            self.status.set("Lasso edit canceled; no picks changed.")
+        if not self.batch_preview or self.batch_preview_scene != self.scene_key():
+            self.clear_batch_preview()
+            self.status.set("Lasso preview expired; draw again.")
+            return
+        _,action,species,_ = self.batch_config
+        selected = sorted(self.batch_preview)
+        self.clear_batch_preview(repaint=False)
+        count = (self.project.remove_many(selected) if action=="remove"
+                 else self.project.assign_many(selected,species))
+        if self.selected not in self.project.rows:
+            self.selected = None
+        verb = "Removed" if action=="remove" else "Reassigned"
+        self.status.set(f"{verb} {count:,} picks. Ctrl+Z to undo; draw another lasso.")
+        self.changed()
+        self.batch_text.set(f"{verb} {count:,} · draw again")
+        self.canvas.focus_set()
         return "break"
 
     def session_state(self):
@@ -1750,7 +1847,8 @@ class App:
                 "linked_thickness":self.details.thickness.get(),"apply_origins":self.apply_origins.get(),
                 "contrast":self.window.get(),"invert":self.invert.get(),"markers":self.show_marks.get(),
                 "depth":self.depth.get(),"mode":self.mode.get(),
-                "ring_diameter_A":self.ring_diameter_A,"sphere_rings":self.sphere_rings.get()}
+                "ring_diameter_A":self.ring_diameter_A,"sphere_rings":self.sphere_rings.get(),
+                "lasso_scope":self.lasso_scope.get(),"lasso_species":self.lasso_species.get(),"lasso_action":self.lasso_action.get()}
 
     def save_session(self,ask=False):
         if not self.project:
@@ -1866,6 +1964,11 @@ class App:
         diameter = valid_ring_diameter(d.get("ring_diameter_A")) or DEFAULT_RING_DIAMETER_A
         self.ring_diameter_text.set(f"{diameter:.15g}")
         self.sphere_rings.set(d.get("sphere_rings") is not False)
+        for var,choices,key in ((self.lasso_scope,LASSO_SCOPES,"lasso_scope"),
+                                (self.lasso_species,LASSO_SPECIES,"lasso_species"),
+                                (self.lasso_action,LASSO_ACTIONS,"lasso_action")):
+            value = d.get(key)
+            var.set(value if value in dict(choices).values() else choices[0][1])
         mode = d.get("mode")
         self.mode.set(mode if mode in ("Inspect","Add","Remove","Assign") else "Inspect")
         entry = d.get("active")
@@ -1915,12 +2018,19 @@ class App:
                 or event.state & 4):
             return
         k = event.keysym.lower()
-        if k == "escape" and self.batch_config is not None:
-            self.finish_batch_mode()
-            self.status.set("Lasso canceled.")
-            return "break"
-        if self.batch_config is not None and k!="l":
-            return "break"
+        if self.batch_config is not None:
+            if k=="escape":
+                if self.batch_preview or self.lasso is not None:
+                    self.cancel_batch_preview()
+                else:
+                    self.finish_batch_mode()
+                    self.status.set("Lasso closed.")
+                return "break"
+            if k in {"return","kp_enter"}:
+                self.apply_batch()
+                return "break"
+            if k not in {"l","i","a","d","c","up","down","prior","next","1","2","3","f"}:
+                return "break"
         if k in {"bracketleft","bracketright","k","r","u"} and self.review_enabled.get():
             if k in {"bracketleft","bracketright"}:
                 self.review_step(-1 if k=="bracketleft" else 1)
