@@ -473,6 +473,75 @@ class WorkflowTests(unittest.TestCase):
                     self.assertEqual(crop.call_args.args[5],5)
             finally:root.destroy()
 
+    def test_native_species_panel_counts_visibility_and_session(self):
+        import tkinter as tk
+        from demo import write_mrc
+        from particle_curator import App
+        with tempfile.TemporaryDirectory() as td:
+            folder=Path(td)
+            for name in ("A","B"):
+                write_mrc(folder/(name+".mrc"),np.zeros((48,48,48)),voxel=(10,10,10))
+            root=tk.Tk();app=App(root)
+            try:
+                self.assertTrue(app.new_star(folder/"species.star",folder=folder,centered=False,pixel_size=10))
+                a,b=app.project.define_species("Ribosome"),app.project.define_species("Complex")
+                ia=app.project.add("A",[10,10,24],species=a)
+                ib=app.project.add("A",[20,20,24],species=b)
+                iu=app.project.add("A",[30,30,24])
+                app.project.add("B",[10,10,24],species=a)
+                app.changed();app.set_slice(24);root.update();app.draw_now()
+                app.activate_species(a)
+                self.assertEqual(app.species_tree.selection(),(str(a),))
+                self.assertEqual(tuple(app.species_tree.item(str(a),"values")),("On","1","2"))
+                app.ring_diameter_text.set("350")
+                with patch("particle_curator.colorchooser.askcolor",return_value=((170,34,204),"#aa22cc")):
+                    app.choose_species_color()
+                app.draw_now()
+                self.assertEqual(app.canvas.itemcget(app.ring_items[ia][1],"outline"),"#aa22cc")
+                app.toggle_species_visibility(b);app.draw_now()
+                self.assertEqual(set(app.ring_items),{ia,iu})
+                self.assertEqual(app.species_tree.item(str(b),"values")[0],"Off")
+                app.remove(ib);self.assertIn(ib,app.project.rows)
+                app.only_species.set(True);app.filter_species();app.draw_now()
+                self.assertEqual(set(app.ring_items),{ia})
+                app.show_all_species();app.draw_now()
+                self.assertEqual(set(app.ring_items),{ia,ib,iu})
+                app.keys(SimpleNamespace(widget=app.canvas,state=0,keysym="F3"))
+                self.assertEqual(app.species_id,b)
+                self.assertEqual(app.ring_diameter_A,200)
+                app.activate_species(a)
+                self.assertEqual(app.ring_diameter_A,350)
+                # Whole-volume lasso must not edit hidden species either.
+                app.toggle_species_visibility(b)
+                app.lasso_scope.set("Whole tomogram");app.start_batch()
+                root.update();app.draw_now()
+                pts=[SimpleNamespace(x=app.offset[0]+(x+.5)*app.scale,y=app.offset[1]+(y+.5)*app.scale)
+                     for x,y in [(5,5),(36,5),(36,36),(5,36)]]
+                app.lasso_start(pts[0])
+                for e in pts[1:]:app.lasso_move(e)
+                app.lasso_finish(pts[0])
+                self.assertEqual(app.batch_preview,{ia,iu})
+                app.toggle_species_visibility(b)
+                self.assertFalse(app.batch_preview)
+                app.finish_batch_mode()
+                app.toggle_species_visibility(b)
+                state=folder/"species.curation.json"
+                with patch("particle_curator.filedialog.asksaveasfilename",return_value=str(state)):
+                    self.assertTrue(app.save_session())
+                app.show_all_species()
+                with patch.object(app,"confirm_discard",return_value=True):
+                    self.assertTrue(app.open_session(state))
+                root.update();app.draw_now()
+                self.assertEqual(app.hidden_species,{b})
+                self.assertEqual(app.species_color(a),"#aa22cc")
+                self.assertEqual(app.species_diameter(a),350)
+                self.assertEqual(app.species_id,a)
+                self.assertNotIn(ib,app.ring_items)
+                app.activate(("star","B"));app.draw_now()
+                self.assertEqual(tuple(app.species_tree.item(str(a),"values")),("On","1","2"))
+                self.assertEqual(tuple(app.species_tree.item(str(b),"values")),("Off","0","1"))
+            finally:root.destroy()
+
     def test_species_diameters_and_gallery(self):
         import tkinter as tk
         from demo import write_mrc
