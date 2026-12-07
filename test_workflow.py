@@ -197,6 +197,71 @@ class WorkflowTests(unittest.TestCase):
             finally:
                 root.destroy()
 
+    def test_spherical_sections_all_planes_and_legacy_toggle(self):
+        import tkinter as tk
+        from demo import write_mrc
+        from particle_curator import App, PLANES
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            voxel = np.array([8.,10.,20.])
+            write_mrc(folder/"A.mrc",np.zeros((64,64,64)),voxel=voxel)
+            root = tk.Tk()
+            app = App(root)
+            try:
+                self.assertTrue(app.new_star(folder/"sphere.star",folder=folder,centered=False,pixel_size=8))
+                i = app.project.add("A",app.transform.stored([32,32,32]))
+                app.changed()
+                root.update()
+                app.ring_diameter_text.set("500")
+                app.depth.set("0")
+                self.assertTrue(app.sphere_rings.get())
+                def ring():
+                    return [j for j in app.canvas.find_withtag(f"particle:{i}")
+                            if "particle-ring" in app.canvas.gettags(j)]
+                for plane,(ax,bx,cx) in PLANES.items():
+                    app.plane.set(plane)
+                    app.change_plane()
+                    # Test several signed distances, including beyond the sphere.
+                    for k in (32,33,27,42,63,0):
+                        app.set_slice(k)
+                        app.draw_now()
+                        dist = abs(k-32)*voxel[cx]
+                        if dist >= 250:
+                            self.assertFalse(ring(),(plane,k))
+                            continue
+                        self.assertEqual(len(ring()),1)
+                        coords = app.canvas.coords(ring()[0])
+                        diameter = 2*np.sqrt(250**2-dist**2)
+                        np.testing.assert_allclose([coords[2]-coords[0],coords[3]-coords[1]],
+                                                   diameter*app.scale/voxel[[ax,bx]])
+                        app.selected = i
+                        app.schedule()
+                        app.draw_now()
+                        np.testing.assert_allclose(app.canvas.coords(ring()[0]),coords)
+                app.plane.set("XY")
+                app.change_plane()
+                app.set_slice(37)
+                app.draw_now()
+                self.assertTrue(ring()) # visible outside the zero-depth slab
+                app.sphere_rings.set(False)
+                app.draw_now()
+                self.assertFalse(ring())
+                app.depth.set("5")
+                app.draw_now()
+                coords = app.canvas.coords(ring()[0])
+                np.testing.assert_allclose([coords[2]-coords[0],coords[3]-coords[1]],500*app.scale/voxel[:2])
+                state=folder/"sphere.curation.json"
+                with patch("particle_curator.filedialog.asksaveasfilename",return_value=str(state)):
+                    self.assertTrue(app.save_session())
+                app.sphere_rings.set(True)
+                with patch.object(app,"confirm_discard",return_value=True):
+                    self.assertTrue(app.open_session(state))
+                root.update()
+                self.assertFalse(app.sphere_rings.get())
+                self.assertEqual(app.ring_diameter_A,500)
+            finally:
+                root.destroy()
+
     def test_scored_review_linked_lasso_session_and_export(self):
         import tkinter as tk
         from demo import generate

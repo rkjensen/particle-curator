@@ -81,11 +81,19 @@ are unchanged.
    the current plane (elliptical in anisotropic voxel grids). The diameter is
    saved in curation sessions, not in the particle STAR. If sampling is unknown,
    a 12-screen-pixel preview is shown until voxel size is calibrated. Changing
-   diameter is display-only; particle coordinates, depth and center-click
-   selection behavior are unchanged.
-   **Depth ±** controls the visibility of nearby slices, not the Z coordinate
-   of a new pick. Dashed markers are on adjacent slices. Use Depth 0 for precise
-   removal when picks overlap across slices. Undo/redo work across all volumes.
+   diameter is display-only; particle coordinates and center-click tolerance
+   are unchanged.
+   **Sphere sections** (on by default) shows the intersection of a 3D sphere
+   with the current slice in XY, XZ or YZ. A 500 Å sphere has a 500 Å ring at
+   its centre, a 400 Å ring 150 Å away, and no ring at or beyond 250 Å.
+   The normal-axis voxel size determines the physical slice offset; in-plane
+   sampling and zoom determine the rendered ellipse. Fractional centres are
+   supported. All visible ring centres remain selectable. Turn Sphere sections
+   off to restore the previous fixed-diameter slab markers (dashed away from
+   the central slice). **Slab ±** controls that legacy display and centre-based
+   slab lasso edits, independent of sphere visibility. It does not change the
+   Z coordinate of a new pick. The sphere setting is saved in curation sessions.
+   Unknown sampling falls back to the slab preview. Undo/redo work across all volumes.
 4. **Save STAR** saves all edits across all tomograms, not just the current view.
    It first asks for an output name. **Export → Save combined STAR as** saves a separate copy. Opening
    a different input STAR or closing the app prompts if edits are unsaved.

@@ -25,6 +25,19 @@ class RingGeometryTests(unittest.TestCase):
         self.assertEqual(valid_ring_diameter("180.5"),180.5)
 
 
+    def test_sphere_sections(self):
+        from particle_curator import sphere_section_factors
+        # 500 A diameter; 10 A slices along Z, tangent at 25 voxels.
+        np.testing.assert_allclose(sphere_section_factors(500,[8,5,10],2,[0,15,20,25,26,-15]),
+                                   [1,.8,.6,0,0,.8])
+        # Each plane uses its own physical normal-axis sampling.
+        for axis,v in enumerate([8,5,10]):
+            np.testing.assert_allclose(sphere_section_factors(500,[8,5,10],axis,[150/v,250/v]),[.8,0])
+        np.testing.assert_allclose(sphere_section_factors(500,[8,5,10],2,[.5]),
+                                   [np.sqrt(1-(5/250)**2)])
+        self.assertIsNone(sphere_section_factors(500,[8,5,np.nan],2,[0]))
+
+
 class ProjectTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
