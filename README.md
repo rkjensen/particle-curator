@@ -76,10 +76,13 @@ are unchanged.
    are bright cyan, new unassigned picks are magenta, and selected picks are
    yellow. A dark halo keeps the two-pixel rings legible on bright or dark
    tomograms. Selection does not enlarge the ring.
-   **Ring diameter (Å)** is an editable physical diameter (default 200 Å),
-   applied to all displayed picks. Rings follow zoom, voxel calibration and
+   **Active species diameter (Å)** is an editable physical diameter (default
+   200 Å). Each species, including Unassigned, has its own diameter; selecting
+   a species changes the field, not other species. All rings use their own
+   species diameter. Rings follow zoom, voxel calibration and
    the current plane (elliptical in anisotropic voxel grids). The diameter is
-   saved in curation sessions, not in the particle STAR. If sampling is unknown,
+   saved in curation sessions, not in the particle STAR. Old sessions with a
+   single diameter use it as the default for all species. If sampling is unknown,
    a 12-screen-pixel preview is shown until voxel size is calibrated. Changing
    diameter is display-only; particle coordinates and center-click tolerance
    are unchanged.
@@ -139,6 +142,21 @@ or the pick. The panes also follow the current pick in the review queue.
 Use **Mark tomogram reviewed** in the sidebar to check off a tomogram
 independently of individual marks. Review marks and checkmarks are saved in
 curation sessions, not in the exported STAR.
+
+### Particle gallery
+
+Click **Gallery** beside the active species. A separate window shows cutouts
+for that species (including Unassigned), not only the particles intersecting
+the current slice. Choose Current tomogram or All tomograms, XY/XZ/YZ and a
+1-, 3- or 5-slice mean. Each square covers 1.5× the species diameter in Å
+and follows calibrated voxel size and corrected fractional coordinates.
+Click a thumbnail to locate it in the main viewer. Gallery contents refresh
+after picking, reassigning, deleting, undoing or changing active species.
+Missing/unreadable tomograms or calibration are labelled rather than guessed.
+Only 16 thumbnails per page are loaded incrementally, with at most two
+gallery volume mappings at a time; no preloading of the dataset. The gallery
+is optional and closed by default. It shows experimental central slices,
+not aligned subtomogram averages.
 
 ### Batch lasso
 

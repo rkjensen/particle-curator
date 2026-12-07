@@ -14,6 +14,7 @@ from sampling import StarSampling
 from origins import OriginShifts, valid_voxel
 from batch import lasso_ids, screen_lasso_ids
 from detail_views import DetailViews
+from particle_gallery import ParticleGallery
 from review import ReviewPanel, ReviewQueue, NO_SCORE
 from session import load_session, read_session_paths, save_session
 
@@ -297,7 +298,13 @@ class App:
         self.slice_var = tk.DoubleVar(value=0)
         self.depth = tk.StringVar(value="1")
         self.sphere_rings = tk.BooleanVar(value=True)
+        self.default_species_diameter_A = DEFAULT_RING_DIAMETER_A
+        self.species_diameters = {}
+        self.diameter_species = 0
+        self.diameter_syncing = False
         self.ring_diameter_A = DEFAULT_RING_DIAMETER_A
+        self.gallery = None
+        self.gallery_calibration_revision = 0
         self.ring_diameter_text = tk.StringVar(value=f"{DEFAULT_RING_DIAMETER_A:g}")
         self.ring_note = tk.StringVar(value="")
         self.window = tk.DoubleVar(value=2.8)
@@ -485,6 +492,7 @@ class App:
         self.species_box.bind("<<ComboboxSelected>>",self.select_species)
         ttk.Button(species_bar,text="New...",style="Small.TButton",command=self.new_species).pack(side="left",padx=2)
         ttk.Button(species_bar,text="Rename...",style="Small.TButton",command=lambda:self.new_species(True)).pack(side="left",padx=2)
+        ttk.Button(species_bar,text="Gallery",style="Small.TButton",command=self.open_gallery).pack(side="left",padx=2)
         ttk.Checkbutton(species_bar,text="Show only active",variable=self.only_species,
                         command=self.filter_species).pack(side="left",padx=(8,0))
         self.origin_toggle = ttk.Checkbutton(species_bar,text="Apply shifts",variable=self.apply_origins,
@@ -562,7 +570,7 @@ class App:
         settings.pack(fill="x",side="bottom",before=nav)
         ring_controls = ttk.Frame(settings,style="Card.TFrame")
         ring_controls.pack(fill="x",pady=(0,4))
-        ttk.Label(ring_controls,text="Ring diameter (Å)",style="CardDim.TLabel").pack(side="left",padx=(0,5))
+        ttk.Label(ring_controls,text="Active species diameter (Å)",style="CardDim.TLabel").pack(side="left",padx=(0,5))
         self.ring_entry = ttk.Spinbox(ring_controls,from_=1,to=MAX_RING_DIAMETER_A,increment=10,
                                      width=8,textvariable=self.ring_diameter_text)
         self.ring_entry.pack(side="left")
@@ -604,6 +612,11 @@ class App:
 
     def init_project(self,project,sampling):
         self.finish_batch_mode()
+        if self.gallery is not None:
+            self.gallery.close()
+        self.default_species_diameter_A = DEFAULT_RING_DIAMETER_A
+        self.species_diameters.clear()
+        self.diameter_species = None
         self.project,self.star_sampling = project,sampling
         self.origin_model = OriginShifts(project,sampling)
         self.apply_origins.set(True)
@@ -723,6 +736,7 @@ class App:
         self.rebuild()
 
     def rebuild(self, prefer=None):
+        self.gallery_calibration_revision += 1
         if self.folder:
             self.files = sorted(f for f in self.folder.rglob("*")
                                 if f.is_file() and f.suffix.lower() in VOLUME_EXTENSIONS)
@@ -861,6 +875,32 @@ class App:
         self.refresh_review_summary()
         self.schedule()
 
+    def volume_transform(self,name,v):
+        """One sampling/coordinate policy for the viewer and gallery."""
+        d = self.views.get(v.path,{})
+        fixed_grid = self.project.has_manual_sampling and not self.project.centered
+        result = self.star_sampling.resolve(
+            name, v.voxel, self.project.optics_for(name) if name else (),
+            volume_override=d.get("volume_override"),coordinate_override=None if fixed_grid else d.get("coordinate_override"))
+        manual_ratio = None if fixed_grid else d.get("factor_override")
+        factor = result.factor if manual_ratio is None else manual_ratio
+        if (not self.project.centered and self.project.manual_binning is not None
+                and manual_ratio is None and d.get("coordinate_override") is None):
+            factor = np.repeat(self.project.manual_binning, 3)
+            if np.isfinite(result.volume).all():
+                result = replace(result,coordinate=result.volume/factor,
+                    coordinate_source="Manual project coordinate-grid ratio",
+                    warnings=tuple(w for w in result.warnings if "assumes 1:1" not in w))
+        error = ""
+        transform = None
+        try:
+            if fixed_grid and (result.coordinate is None or not np.isfinite(result.volume).all()):
+                raise ValueError("Set the volume voxel size in Å before picking; the STAR grid is fixed.")
+            transform = Transform(self.project.centered,v.dims,result.volume,factor,0 if fixed_grid else d.get("base",0))
+        except ValueError as exc:
+            error = str(exc)
+        return result,transform,manual_ratio,factor,error
+
     def set_transform(self):
         if self.volume is None or self.project is None:
             return
@@ -870,26 +910,8 @@ class App:
         xy = " × ".join(str(int(x)) for x in v.dims)
         name,_ = self.entries[self.active]
         fixed_grid = self.project.has_manual_sampling and not self.project.centered
-        self.sampling = result = self.star_sampling.resolve(
-            name, v.voxel, self.project.optics_for(name) if name else (),
-            volume_override=d.get("volume_override"),coordinate_override=None if fixed_grid else d.get("coordinate_override"))
-        self.transform_error = ""
-        self.transform = None
-        try:
-            manual_ratio = None if fixed_grid else d.get("factor_override")
-            factor = result.factor if manual_ratio is None else manual_ratio
-            if fixed_grid and (result.coordinate is None or not np.isfinite(result.volume).all()):
-                raise ValueError("Set the volume voxel size in Å before picking; the STAR grid is fixed.")
-            if (not self.project.centered and self.project.manual_binning is not None
-                    and manual_ratio is None and d.get("coordinate_override") is None):
-                factor = np.repeat(self.project.manual_binning, 3)
-                if np.isfinite(result.volume).all():
-                    self.sampling = result = replace(result, coordinate=result.volume/factor,
-                        coordinate_source="Manual project coordinate-grid ratio",
-                        warnings=tuple(w for w in result.warnings if "assumes 1:1" not in w))
-            self.transform = Transform(self.project.centered,v.dims,result.volume,factor,0 if fixed_grid else d.get("base",0))
-        except ValueError as e:
-            self.transform_error = str(e)
+        result,self.transform,manual_ratio,factor,self.transform_error = self.volume_transform(name,v)
+        self.sampling = result
         if self.project.centered:
             mode = "RELION centered Å"
         else:
@@ -953,6 +975,7 @@ class App:
         if dialog.result is None:
             return
         d.update(dialog.result)
+        self.gallery_calibration_revision += 1
         self.session_change()
         self.set_transform()
         self.summary()
@@ -984,6 +1007,7 @@ class App:
         self.species_box.configure(values=labels)
         self.species_box.current(self.species_menu.index(self.species_id))
         self.update_species_dot()
+        self.sync_species_diameter()
 
     def update_species_dot(self):
         c = self.species_id
@@ -994,6 +1018,7 @@ class App:
         if index >= 0:
             self.species_id = self.species_menu[index]
             self.update_species_dot()
+            self.sync_species_diameter()
             self.filter_species()
 
     def filter_species(self):
@@ -1022,6 +1047,8 @@ class App:
         except ValueError as exc:
             messagebox.showerror("Invalid species",str(exc),parent=self.root)
             return
+        if not rename:
+            self.species_diameters.pop(self.species_id,None)
         self.changed()
         self.status.set(f"Active species: {self.project.species_label(self.species_id)}")
 
@@ -1117,6 +1144,8 @@ class App:
         canvas.delete("overlay")
         self.visible = []
         self.ring_items = {}
+        if self.gallery is not None:
+            self.gallery.sync()
         self.sync_details()
         w,h = canvas.winfo_width(),canvas.winfo_height()
         if w < 5 or h < 5:
@@ -1201,21 +1230,73 @@ class App:
         self.session_change()
         self.schedule()
 
+    def species_diameter(self,species):
+        return self.species_diameters.get(species,self.default_species_diameter_A)
+
+    def sync_species_diameter(self,force=False):
+        if not force and self.diameter_species == self.species_id:
+            return
+        self.diameter_species = self.species_id
+        self.ring_diameter_A = self.species_diameter(self.species_id)
+        self.diameter_syncing = True
+        try:
+            self.ring_diameter_text.set(f"{self.ring_diameter_A:.15g}")
+            self.ring_entry.state(["!invalid"])
+        finally:
+            self.diameter_syncing = False
+
     def ring_diameter_changed(self,*_):
+        if self.diameter_syncing:
+            return
         value = valid_ring_diameter(self.ring_diameter_text.get())
         self.ring_entry.state(["invalid"] if value is None else ["!invalid"])
-        if value is not None and value != self.ring_diameter_A:
+        if value is not None and value != self.species_diameter(self.species_id):
+            self.species_diameters[self.species_id] = value
             self.ring_diameter_A = value
             self.session_change()
         self.schedule()
+
+    def open_gallery(self):
+        if not self.project:
+            self.status.set("Open a particle STAR before opening the gallery.")
+            return
+        if self.gallery is None:
+            self.gallery = ParticleGallery(self)
+        self.gallery.window.deiconify()
+        self.gallery.window.lift()
+        self.gallery.sync()
+
+    def gallery_context(self,name):
+        """Read a matched volume without switching the main viewer."""
+        _,path = self.entries.get(("star",name),(None,None))
+        if path is None:
+            raise ValueError("No matched volume")
+        v = self.volume if self.volume is not None and self.volume.path==path else Volume(path)
+        result,transform,_,_,error = self.volume_transform(name,v)
+        if transform is None:
+            raise ValueError(error)
+        origin = OriginShifts(self.project,self.star_sampling)
+        return v,result,transform,origin
+
+    def gallery_center(self,i,context):
+        v,result,transform,origin = context
+        name = self.project.by_id[i]
+        xyz = transform.display(np.array([self.project.xyz[i]],dtype=float))
+        if self.apply_origins.get() and origin.has_origins:
+            voxel = valid_voxel(transform.voxel,result.coordinate,transform.factor,self.project.centered)
+            xyz,_,_ = origin.corrected([i],xyz,name,voxel,
+                    legacy_override=self.views.get(v.path,{}).get("legacy_origin_override"))
+        return xyz[0]
 
     def draw_picks(self,ax,bx,cx,k,dims,w,h,ox,oy,sw):
         canvas = self.canvas
         ids,xyz = self.get_points()
         voxel = self.sampling.volume if self.sampling is not None else self.volume.voxel
-        (rx,ry),calibrated = particle_ring_radii(self.ring_diameter_A,voxel,ax,bx,sw)
+        diameters = np.fromiter((self.species_diameter(self.project.classes[int(i)]) for i in ids),
+                                dtype=float,count=len(ids))
+        (_, _),calibrated = particle_ring_radii(self.ring_diameter_A,voxel,ax,bx,sw)
         distances = np.abs(xyz[:,cx]-k)
-        sections = sphere_section_factors(self.ring_diameter_A,voxel,cx,distances) if self.sphere_rings.get() else None
+        sections = sphere_section_factors(diameters,voxel,cx,distances) if self.sphere_rings.get() else None
         if valid_ring_diameter(self.ring_diameter_text.get()) is None:
             self.ring_note.set(f"Invalid value — using {self.ring_diameter_A:g} Å")
         elif not calibrated or (self.sphere_rings.get() and sections is None):
@@ -1234,7 +1315,11 @@ class App:
             px = ox+(xyz[indices,ax]+.5)*sw
             py = oy+(xyz[indices,bx]+.5)*sw
             factors = sections[indices] if sections is not None else np.ones(len(indices))
-            rxs,rys = rx*factors,ry*factors
+            if calibrated:
+                rxs = diameters[indices]*sw/(2*voxel[ax])*factors
+                rys = diameters[indices]*sw/(2*voxel[bx])*factors
+            else:
+                rxs,rys = 6*factors,6*factors
             onscreen = (px>-rxs-4)&(px<w+rxs+4)&(py>-rys-4)&(py<h+rys+4)
             selected_species = self.species_id if self.only_species.get() else None
             for i,x,y,dz,prx,pry in zip(ids[indices[onscreen]],px[onscreen],py[onscreen],
@@ -1721,7 +1806,8 @@ class App:
         return (id(self.project),self.active,self.plane.get(),int(self.slice_var.get()),self.zoom,self.pan,
                 self.offset,self.scale,self.canvas.winfo_width(),self.canvas.winfo_height(),
                 self.only_species.get(),self.species_id,self.apply_origins.get(),id(self.transform),
-                self.depth.get(),self.show_marks.get(),self.sphere_rings.get(),self.ring_diameter_A,
+                self.depth.get(),self.show_marks.get(),self.sphere_rings.get(),self.default_species_diameter_A,
+                tuple(sorted(self.species_diameters.items())),
                 self.batch_config,self.project.mark if self.project else 0)
 
     def lasso_start(self,event):
@@ -1847,7 +1933,8 @@ class App:
                 "linked_thickness":self.details.thickness.get(),"apply_origins":self.apply_origins.get(),
                 "contrast":self.window.get(),"invert":self.invert.get(),"markers":self.show_marks.get(),
                 "depth":self.depth.get(),"mode":self.mode.get(),
-                "ring_diameter_A":self.ring_diameter_A,"sphere_rings":self.sphere_rings.get(),
+                "ring_diameter_A":self.default_species_diameter_A,"sphere_rings":self.sphere_rings.get(),
+                "species_diameters_A":{str(k):v for k,v in self.species_diameters.items() if k==0 or k in self.project.species},
                 "lasso_scope":self.lasso_scope.get(),"lasso_species":self.lasso_species.get(),"lasso_action":self.lasso_action.get()}
 
     def save_session(self,ask=False):
@@ -1961,8 +2048,10 @@ class App:
         self.show_marks.set(d.get("markers") is not False)
         depth = str(d.get("depth","1"))
         self.depth.set(depth if depth.isdecimal() and len(depth)<=3 and int(depth)<=100 else "1")
-        diameter = valid_ring_diameter(d.get("ring_diameter_A")) or DEFAULT_RING_DIAMETER_A
-        self.ring_diameter_text.set(f"{diameter:.15g}")
+        self.default_species_diameter_A = valid_ring_diameter(d.get("ring_diameter_A")) or DEFAULT_RING_DIAMETER_A
+        self.species_diameters = {k:value for k in [0,*self.project.species]
+                                  if (value:=valid_ring_diameter(mapping("species_diameters_A").get(str(k)))) is not None}
+        self.sync_species_diameter(force=True)
         self.sphere_rings.set(d.get("sphere_rings") is not False)
         for var,choices,key in ((self.lasso_scope,LASSO_SCOPES,"lasso_scope"),
                                 (self.lasso_species,LASSO_SPECIES,"lasso_species"),
