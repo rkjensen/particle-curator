@@ -296,6 +296,9 @@ class WorkflowTests(unittest.TestCase):
                     from particle_curator import LASSO_SPECIES,LASSO_ACTIONS
                     app.lasso_species.set(dict(LASSO_SPECIES)[species_scope])
                     app.lasso_action.set(dict(LASSO_ACTIONS)[action])
+                    if action=="assign":
+                        app.lasso_target.set(app.lasso_target_labels[a])
+                        app.lasso_target_changed()
                     if app.batch_config is None:
                         app.start_batch()
                     app.lasso_options_changed()
@@ -387,7 +390,7 @@ class WorkflowTests(unittest.TestCase):
                 app.apply_batch()
                 self.assertIn(i,app.project.rows)
                 preview()
-                app.lasso_action.set("Assign to active")
+                app.lasso_action.set("Assign")
                 app.lasso_options_changed()
                 self.assertFalse(app.batch_preview)
                 app.apply_batch()
@@ -471,6 +474,78 @@ class WorkflowTests(unittest.TestCase):
                         root.update();time.sleep(.005)
                     self.assertIn(0,g.photos)
                     self.assertEqual(crop.call_args.args[5],5)
+            finally:root.destroy()
+
+    def test_lasso_explicit_destination_active_source_and_whole_tomogram(self):
+        import tkinter as tk
+        from demo import write_mrc
+        from particle_curator import App
+        with tempfile.TemporaryDirectory() as td:
+            folder=Path(td)
+            write_mrc(folder/"A.mrc",np.zeros((64,64,64)),voxel=(10,10,10))
+            root=tk.Tk();app=App(root)
+            try:
+                self.assertTrue(app.new_star(folder/"assign.star",folder=folder,centered=False,pixel_size=10))
+                a,b,c=[app.project.define_species(n) for n in ("Source","Destination","Other")]
+                ia=app.project.add("A",[15,15,32],species=a)
+                deep=app.project.add("A",[20,15,2],species=a)
+                ib=app.project.add("A",[25,20,32],species=b)
+                ic=app.project.add("A",[15,25,32],species=c)
+                app.changed();app.activate_species(a)
+                app.only_species.set(True);app.filter_species()
+                app.set_slice(32);root.update();app.draw_now()
+                app.lasso_action.set("Assign")
+                app.lasso_species.set("Active species")
+                app.lasso_scope.set("Whole tomogram")
+                app.start_batch();root.update();app.draw_now()
+                self.assertEqual(str(app.lasso_target_box.cget("state")),"readonly")
+                def select_target(target):
+                    app.lasso_target.set(app.lasso_target_labels[target])
+                    app.lasso_target_changed()
+                def draw():
+                    pts=[SimpleNamespace(x=app.offset[0]+(x+.5)*app.scale,y=app.offset[1]+(y+.5)*app.scale)
+                         for x,y in [(10,10),(30,10),(30,30),(10,30)]]
+                    app.lasso_start(pts[0])
+                    for e in pts[1:]:app.lasso_move(e)
+                    app.lasso_finish(pts[0])
+                draw()
+                self.assertFalse(app.batch_preview) # no implicit target
+                select_target(b);draw()
+                self.assertEqual(app.batch_preview,{ia,deep})
+                self.assertIn("Destination",app.batch_text.get())
+                self.assertIn("target hidden",app.batch_text.get())
+                app.apply_batch();app.draw_now()
+                self.assertEqual([app.project.classes[i] for i in (ia,deep,ib,ic)],[b,b,b,c])
+                self.assertEqual(app.species_id,a)
+                self.assertTrue(app.only_species.get())
+                app.undo();app.draw_now()
+                self.assertEqual([app.project.classes[i] for i in (ia,deep,ib,ic)],[a,a,b,c])
+                app.show_all_species();app.draw_now()
+                app.toggle_species_visibility(c);app.draw_now()
+                app.lasso_species.set("All species");app.lasso_options_changed()
+                app.lasso_scope.set("Visible particles");app.lasso_options_changed()
+                draw();self.assertEqual(app.batch_preview,{ia}) # deep outside sphere, target unchanged
+                select_target(0)
+                self.assertFalse(app.batch_preview)
+                app.apply_batch();self.assertEqual(app.project.classes[ia],a)
+                draw();self.assertEqual(app.batch_preview,{ia,ib})
+                app.apply_batch();app.draw_now()
+                self.assertEqual([app.project.classes[i] for i in (ia,deep,ib,ic)],[0,a,0,c])
+                app.undo();app.draw_now()
+                select_target(b)
+                app.project.define_species("Renamed",existing=b)
+                app.changed();app.draw_now()
+                self.assertEqual(app.lasso_target_id,b)
+                self.assertIn("Renamed",app.lasso_target.get())
+                state=folder/"assign.curation.json"
+                with patch("particle_curator.filedialog.asksaveasfilename",return_value=str(state)):
+                    self.assertTrue(app.save_session())
+                with patch.object(app,"confirm_discard",return_value=True):
+                    self.assertTrue(app.open_session(state))
+                root.update()
+                self.assertEqual(app.lasso_target_id,b)
+                self.assertEqual(app.lasso_action.get(),"Assign")
+                self.assertIn("Renamed",app.lasso_target.get())
             finally:root.destroy()
 
     def test_native_species_panel_counts_visibility_and_session(self):

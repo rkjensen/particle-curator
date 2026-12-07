@@ -194,16 +194,21 @@ centres**, **Centre slab** (Pick depth ± setting), and **Whole tomogram** retai
 centre-based selection; whole-tomogram mode projects all depths, even
 particles not visible in the overlay.
 
-Choose **All species** (including unassigned) or **Active species**, then
-**Remove** or **Assign to active** in the toolbar. **Show only active** still
-protects hidden species in every scope: turn it off and choose All species
-to reassign other species. Draw around particle centres; release to see the
+Choose **All species** (including unassigned) or **Active species** as
+the source, then **Remove** or **Assign** in the toolbar. For Assign, select
+the destination independently in **Assign to** (including Unassigned).
+The destination may be hidden or different from the active species; source
+visibility is still respected, even in Whole tomogram scope. This lets you
+isolate a source species and reassign it without switching the active
+species. Picks already in the destination are skipped. The preview names
+the destination and warns when reassigned picks will become hidden.
+Draw around particle centres; release to see the
 highlighted preview and count, then press **Enter** or the count-labelled
 action button to apply. **Clear** or **Esc** discards the preview. Draw again
 without reopening settings; **L** or Esc with no preview exits. One Undo
 reverses each applied batch. Changing the view, scope, action or species
 invalidates a pending preview; a volume switch exits the tool. The scope,
-species filter and action are remembered in curation sessions, but pending
+source filter, action and destination are remembered in curation sessions, but pending
 previews are never saved. The visible scope uses rendered screen coordinates
 rather than rescanning the tomogram, and recolors only changed ring items
 for the preview.
