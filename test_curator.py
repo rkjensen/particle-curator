@@ -17,13 +17,17 @@ class ProjectTests(unittest.TestCase):
     def test_new_manual_star_default_relion4(self):
         from model import PIXELS, CENTERED, manual_volume_names
         output = self.root/"manual.star"
-        p = StarProject.create_manual(output,binning=4)
+        p = StarProject.create_manual(output,pixel_size=2)
         self.assertEqual(p.coord_cols,PIXELS)
-        self.assertEqual(p.manual_binning,4)
+        self.assertTrue(p.has_manual_sampling)
+        self.assertIn('_rlnTomoTiltSeriesPixelSize #3',p.text)
+        from sampling import StarSampling
+        s = StarSampling(p.text).resolve('tomo_A',[8]*3,p.optics_for('tomo_A'))
+        np.testing.assert_allclose(s.coordinate,[2]*3)
         self.assertEqual(p.display_name,"manual.star")
         self.assertFalse(p.rows)
         original = p.path.read_bytes()
-        t = Transform(False,[40]*3,[8]*3,p.manual_binning)
+        t = Transform(False,[40]*3,[8]*3,s.factor)
         i = p.add("tomo_A",t.stored([3,5,7]))
         p.undo()
         self.assertFalse(p.rows)
@@ -31,21 +35,25 @@ class ProjectTests(unittest.TestCase):
         p.save(output)
         q = StarProject(output)
         self.assertEqual(q.xyz[0],(12.,20.,28.))
-        self.assertEqual(q.manual_binning,4)
+        self.assertTrue(q.has_manual_sampling)
+        np.testing.assert_allclose(StarSampling(q.text).resolve('tomo_A',[8]*3,q.optics_for('tomo_A')).factor,[4]*3)
+        self.assertEqual(q.optics_for('tomo_A'),{'1'})
         self.assertEqual(p.path.read_bytes(),original)
         before = output.read_bytes()
         with self.assertRaises(FileExistsError):
-            StarProject.create_manual(output)
+            StarProject.create_manual(output,pixel_size=2)
         self.assertEqual(output.read_bytes(),before)
-        q = StarProject.create_manual(self.root/"centered.star",centered=True)
+        q = StarProject.create_manual(self.root/"centered.star",centered=True,pixel_size=7.5)
         self.assertEqual(q.coord_cols,CENTERED)
+        self.assertIn('_rlnCoordinatePixelSize #3',q.text)
+        self.assertNotIn('_rlnTomoTiltSeriesPixelSize',q.text)
         paths = [self.root/"a"/"same.mrc",self.root/"b"/"same.rec",self.root/"unique.mrc"]
         mapping = manual_volume_names(self.root,paths)
         self.assertEqual(set(mapping),{"a/same.mrc","b/same.rec","unique"})
         occupied = self.root/"occupied.star"
         occupied.write_text("unchanged")
         with self.assertRaises(FileExistsError):
-            StarProject.create_manual(occupied)
+            StarProject.create_manual(occupied,pixel_size=2)
         self.assertEqual(occupied.read_text(),"unchanged")
         self.assertFalse((self.root/".occupied.star.manual-source.star").exists())
 

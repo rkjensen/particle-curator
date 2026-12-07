@@ -24,8 +24,10 @@ class WorkflowTests(unittest.TestCase):
             app = App(root)
             output = folder/"manual.star"
             try:
-                with patch("particle_curator.NewStarDialog",return_value=SimpleNamespace(result=(False,4.0))):
+                with patch("particle_curator.NewStarDialog",return_value=SimpleNamespace(result=(False,1.875))) as dialog:
                     self.assertTrue(app.new_star(output,folder=folder))
+                    from particle_curator import default_manual_pixel_size
+                    self.assertEqual(default_manual_pixel_size(dialog.call_args.kwargs['volume']),7.5)
                 root.update()
                 app.draw_now()
                 self.assertEqual(app.project.coord_cols,PIXELS)
@@ -49,7 +51,8 @@ class WorkflowTests(unittest.TestCase):
                 self.assertTrue(app.save())
                 saved = StarProject(output)
                 self.assertEqual(len(saved.rows),2)
-                self.assertEqual(saved.manual_binning,4)
+                from sampling import StarSampling
+                np.testing.assert_allclose(StarSampling(saved.text).resolve('tomo_A',[7.5]*3,saved.optics_for('tomo_A')).coordinate,[1.875]*3)
                 source = app.project.path
                 self.assertFalse(StarProject(source).rows)
                 state = folder/"manual.curation.json"
